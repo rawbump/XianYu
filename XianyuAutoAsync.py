@@ -5348,8 +5348,12 @@ class XianyuLive:
             # 自动刷新成功后清除手动标记
             if self.current_token:
                 self.manual_token = False
+        elif self.manual_token:
+            # 手动设置的 Token 直接使用，不触发自动刷新
+            # 如果手动 Token 连接失败，会在下次重连时自动清除 manual_token 标记后走正常刷新流程
+            logger.info(f"【{self.cookie_id}】使用手动设置的Token（跳过自动刷新）")
         elif (time.time() - self.last_token_refresh_time) >= self.token_refresh_interval:
-            logger.info(f"【{self.cookie_id}】Token已过期，刷新token...（当前{'手动设置' if self.manual_token else '自动获取'}的Token将在成功后被替换）")
+            logger.info(f"【{self.cookie_id}】Token已过期，刷新token...")
             old_token = self.current_token
             token_refresh_attempted = True
             await self.refresh_token()
@@ -8174,6 +8178,12 @@ class XianyuLive:
                     logger.error(f"【{self.cookie_id}】异常类型: {error_type}")
                     logger.error(f"【{self.cookie_id}】异常信息: {error_msg}")
                     logger.warning(f"【{self.cookie_id}】异常堆栈:\n{traceback.format_exc()}")
+                    
+                    # 如果是手动设置的 Token 连接失败，清除手动标记
+                    # 这样下次重连时会走自动刷新流程
+                    if self.manual_token:
+                        self.manual_token = False
+                        logger.warning(f"【{self.cookie_id}】手动设置的Token连接失败，已清除手动标记，下次将尝试自动获取Token")
                     
                     # 确保清理 WebSocket 引用
                     if self.ws:

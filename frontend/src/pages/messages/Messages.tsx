@@ -1,8 +1,9 @@
-import { useState, useEffect, useRef } from 'react'
+import { useState, useEffect, useRef, useCallback } from 'react'
 import { motion } from 'framer-motion'
-import { MessageSquare, Search, Send, RefreshCw, ChevronLeft, ChevronRight, User, Bot, ArrowLeft } from 'lucide-react'
+import { MessageSquare, Search, Send, RefreshCw, ChevronLeft, ChevronRight, User, Bot, ArrowLeft, Wifi, WifiOff } from 'lucide-react'
 import { getConversations, getConversationMessages, sendQuickReply } from '@/api/messages'
 import type { Conversation, ChatMessage } from '@/api/messages'
+import { getConnectionStatusList, type ConnectionStatus } from '@/api/connection'
 import { get } from '@/utils/request'
 
 interface Account {
@@ -35,6 +36,42 @@ export function Messages() {
     const [replyError, setReplyError] = useState('')
 
     const messagesEndRef = useRef<HTMLDivElement>(null)
+
+    // WebSocket 连接状态
+    const [connectionStatuses, setConnectionStatuses] = useState<ConnectionStatus[]>([])
+
+    const loadConnectionStatus = useCallback(async () => {
+        try {
+            const result = await getConnectionStatusList()
+            if (Array.isArray(result)) {
+                setConnectionStatuses(result)
+            }
+        } catch { /* ignore */ }
+    }, [])
+
+    useEffect(() => {
+        loadConnectionStatus()
+        const timer = setInterval(loadConnectionStatus, 10000)
+        return () => clearInterval(timer)
+    }, [loadConnectionStatus])
+
+    // 获取当前选中账号的连接状态
+    const getSelectedConnectionStatus = () => {
+        if (!selectedAccount) {
+            // 未选择具体账号时，显示所有账号的汇总
+            const connected = connectionStatuses.filter(s => s.connected).length
+            const total = connectionStatuses.length
+            if (total === 0) return { color: 'bg-slate-400', text: '无账号', icon: 'off' as const }
+            if (connected === total) return { color: 'bg-emerald-500', text: `全部已连接 (${connected})`, icon: 'on' as const }
+            if (connected > 0) return { color: 'bg-amber-500', text: `${connected}/${total} 已连接`, icon: 'on' as const }
+            return { color: 'bg-red-500', text: `全部未连接 (${total})`, icon: 'off' as const }
+        }
+        const status = connectionStatuses.find(s => s.cookie_id === selectedAccount)
+        if (!status) return { color: 'bg-slate-400', text: '未知', icon: 'off' as const }
+        if (status.connected) return { color: 'bg-emerald-500', text: '已连接', icon: 'on' as const }
+        if (status.task_running) return { color: 'bg-amber-500', text: '连接中', icon: 'on' as const }
+        return { color: 'bg-red-500', text: '未连接', icon: 'off' as const }
+    }
 
     // 加载账号列表
     useEffect(() => {
@@ -201,6 +238,20 @@ export function Messages() {
                                 <option key={acc.id} value={acc.id}>{acc.id}</option>
                             ))}
                         </select>
+                        {/* WebSocket 连接状态指示器 */}
+                        {(() => {
+                            const wsStatus = getSelectedConnectionStatus()
+                            return (
+                                <div className="flex items-center gap-2 px-3 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700">
+                                    {wsStatus.icon === 'on'
+                                        ? <Wifi className="w-3.5 h-3.5 text-emerald-500 flex-shrink-0" />
+                                        : <WifiOff className="w-3.5 h-3.5 text-red-400 flex-shrink-0" />
+                                    }
+                                    <div className={`w-2 h-2 rounded-full ${wsStatus.color} animate-pulse`} />
+                                    <span className="text-xs text-slate-600 dark:text-slate-400">WS: {wsStatus.text}</span>
+                                </div>
+                            )
+                        })()}
                         <div className="flex gap-2">
                             <input
                                 type="text"
