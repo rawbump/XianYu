@@ -801,4 +801,7 @@ frontend/.vite/
 frontend/coverage/
 
 # 临时项目文件夹
-xianyu-auto-reply-self-temp/
+xianyu-auto-reply-self-temp/.pnpm-store
+
+# pnpm store
+.pnpm-store/

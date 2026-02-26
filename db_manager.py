@@ -62,7 +62,29 @@ class DBManager:
 
         logger.info(f"SQL日志已启用，日志级别: {self.sql_log_level}")
 
+        # 安全修复：合法表名白名单，用于防止SQL注入
+        self._valid_table_names = {
+            'users', 'cookies', 'keywords', 'chat_logs', 'system_settings',
+            'notification_channels', 'notification_history', 'cards', 'card_bindings',
+            'item_info_cache', 'order_events', 'order_tracking', 'old_notification_channels',
+            'login_sessions', 'verification_codes', 'api_keys', 'blacklist',
+            'cookie_status', 'default_replies', 'message_notifications', 'item_info',
+            'ai_reply_settings', 'ai_conversations', 'ai_item_cache', 'delivery_rules',
+            'captcha_codes', 'orders',
+        }
+
         self.init_db()
+
+    def _validate_table_name(self, table_name: str) -> str:
+        """安全修复：验证表名是否合法，防止SQL注入"""
+        import re
+        # 表名只允许字母、数字和下划线
+        if not re.match(r'^[a-zA-Z_][a-zA-Z0-9_]*$', table_name):
+            raise ValueError(f"非法表名: {table_name}")
+        # 检查白名单
+        if table_name not in self._valid_table_names:
+            raise ValueError(f"未知表名: {table_name}，不在合法表名列表中")
+        return table_name
     
     def init_db(self):
         """初始化数据库表结构"""
@@ -181,6 +203,12 @@ class DBManager:
                 FOREIGN KEY (cookie_id) REFERENCES cookies (id) ON DELETE CASCADE
             )
             ''')
+
+            # 迁移：为 ai_conversations 添加 image_url 列
+            try:
+                cursor.execute("ALTER TABLE ai_conversations ADD COLUMN image_url TEXT")
+            except Exception:
+                pass  # 列已存在
 
             # 创建AI商品信息缓存表
             cursor.execute('''
@@ -313,6 +341,26 @@ class DBManager:
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 FOREIGN KEY (card_id) REFERENCES cards(id) ON DELETE CASCADE
+            )
+            ''')
+
+            # 创建待确认发货表
+            cursor.execute('''
+            CREATE TABLE IF NOT EXISTS pending_deliveries (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                order_id TEXT NOT NULL,
+                chat_id TEXT NOT NULL,
+                item_id TEXT,
+                cookie_id TEXT NOT NULL,
+                send_user_id TEXT NOT NULL,
+                send_user_name TEXT,
+                rule_id INTEGER,
+                confirm_message TEXT,
+                confirm_keywords TEXT DEFAULT '确认',
+                status TEXT DEFAULT 'pending',
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                confirmed_at TIMESTAMP,
+                UNIQUE(order_id, cookie_id)
             )
             ''')
 
@@ -454,6 +502,22 @@ class DBManager:
             )
             ''')
 
+            # 创建商品知识摘要表
+            cursor.execute('''
+            CREATE TABLE IF NOT EXISTS item_knowledge (
+                item_id TEXT NOT NULL,
+                cookie_id TEXT NOT NULL,
+                summary TEXT,
+                faq_json TEXT,
+                conversation_count INTEGER DEFAULT 0,
+                message_count INTEGER DEFAULT 0,
+                last_generated TIMESTAMP,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (item_id, cookie_id)
+            )
+            ''')
+
             # 插入默认系统设置（不包括管理员密码，由reply_server.py初始化）
             cursor.execute('''
             INSERT OR IGNORE INTO system_settings (key, value, description) VALUES
@@ -468,7 +532,7 @@ class DBManager:
             ('smtp_from', '', '发件人显示名（留空则使用用户名）'),
             ('smtp_use_tls', 'true', '是否启用TLS'),
             ('smtp_use_ssl', 'false', '是否启用SSL'),
-            ('qq_reply_secret_key', 'xianyu_qq_reply_2024', 'QQ回复消息API秘钥')
+            ('qq_reply_secret_key', '', 'QQ回复消息API秘钥（请在系统设置中配置）')
             ''')
 
             # 检查并升级数据库
@@ -653,13 +717,16 @@ class DBManager:
             admin_exists = cursor.fetchone()[0] > 0
 
             if not admin_exists:
-                # 首次创建admin用户，设置默认密码
-                default_password_hash = hashlib.sha256("admin123".encode()).hexdigest()
+                # 安全修复：首次创建admin用户，使用随机生成的默认密码
+                import secrets as _secrets
+                _default_pwd = _secrets.token_urlsafe(12)
+                default_password_hash = hashlib.sha256(_default_pwd.encode()).hexdigest()
                 cursor.execute('''
                 INSERT INTO users (username, email, password_hash) VALUES
                 ('admin', 'admin@localhost', ?)
                 ''', (default_password_hash,))
-                logger.info("创建默认admin用户，密码: admin123")
+                logger.warning(f"创建默认admin用户，随机密码: {_default_pwd}")
+                logger.warning("⚠️ 请立即登录后修改默认密码！")
 
             # 获取admin用户ID，用于历史数据绑定
             self._execute_sql(cursor, "SELECT id FROM users WHERE username = 'admin'")
@@ -699,6 +766,22 @@ class DBManager:
                 else:
                     # user_id列存在，更新NULL值
                     self._execute_sql(cursor, "UPDATE delivery_rules SET user_id = ? WHERE user_id IS NULL", (admin_user_id,))
+
+                # 为delivery_rules表添加item_id字段（商品绑定模式）
+                try:
+                    self._execute_sql(cursor, "SELECT item_id FROM delivery_rules LIMIT 1")
+                except sqlite3.OperationalError:
+                    self._execute_sql(cursor, "ALTER TABLE delivery_rules ADD COLUMN item_id TEXT")
+                    logger.info("delivery_rules表已添加item_id字段（商品绑定模式）")
+
+                # 为delivery_rules表添加确认发货字段
+                try:
+                    self._execute_sql(cursor, "SELECT require_confirm FROM delivery_rules LIMIT 1")
+                except sqlite3.OperationalError:
+                    self._execute_sql(cursor, "ALTER TABLE delivery_rules ADD COLUMN require_confirm BOOLEAN DEFAULT 0")
+                    self._execute_sql(cursor, "ALTER TABLE delivery_rules ADD COLUMN confirm_message TEXT")
+                    self._execute_sql(cursor, "ALTER TABLE delivery_rules ADD COLUMN confirm_keywords TEXT DEFAULT '确认'")
+                    logger.info("delivery_rules表已添加确认发货字段（require_confirm, confirm_message, confirm_keywords）")
 
                 # 为notification_channels表添加user_id字段（如果不存在）
                 try:
@@ -1026,6 +1109,7 @@ class DBManager:
     def _migrate_table_data(self, cursor, table_name: str):
         """迁移指定表的数据"""
         try:
+            table_name = self._validate_table_name(table_name)
             if table_name == 'old_notification_channels':
                 # 迁移通知渠道数据
                 cursor.execute(f"SELECT COUNT(*) FROM {table_name}")
@@ -1940,6 +2024,185 @@ class DBManager:
                 logger.error(f"获取所有AI回复设置失败: {e}")
                 return {}
 
+    # -------------------- 商品知识摘要操作 --------------------
+    def save_item_knowledge(self, item_id: str, cookie_id: str, summary: str, 
+                           faq_json: str, conversation_count: int, message_count: int) -> bool:
+        """保存或更新商品知识摘要"""
+        with self.lock:
+            try:
+                cursor = self.conn.cursor()
+                cursor.execute('''
+                INSERT INTO item_knowledge 
+                (item_id, cookie_id, summary, faq_json, conversation_count, message_count, last_generated, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+                ON CONFLICT(item_id, cookie_id) DO UPDATE SET
+                    summary = excluded.summary,
+                    faq_json = excluded.faq_json,
+                    conversation_count = excluded.conversation_count,
+                    message_count = excluded.message_count,
+                    last_generated = CURRENT_TIMESTAMP,
+                    updated_at = CURRENT_TIMESTAMP
+                ''', (item_id, cookie_id, summary, faq_json, conversation_count, message_count))
+                self.conn.commit()
+                logger.info(f"商品知识摘要保存成功: item_id={item_id}, cookie_id={cookie_id}")
+                return True
+            except Exception as e:
+                logger.error(f"保存商品知识摘要失败: {e}")
+                self.conn.rollback()
+                return False
+
+    def get_item_knowledge(self, item_id: str, cookie_id: str) -> dict:
+        """获取指定商品的知识摘要"""
+        with self.lock:
+            try:
+                cursor = self.conn.cursor()
+                cursor.execute('''
+                SELECT summary, faq_json, conversation_count, message_count, 
+                       last_generated, created_at, updated_at
+                FROM item_knowledge 
+                WHERE item_id = ? AND cookie_id = ?
+                ''', (item_id, cookie_id))
+                row = cursor.fetchone()
+                if row:
+                    return {
+                        'item_id': item_id,
+                        'cookie_id': cookie_id,
+                        'summary': row[0],
+                        'faq_json': row[1],
+                        'conversation_count': row[2],
+                        'message_count': row[3],
+                        'last_generated': row[4],
+                        'created_at': row[5],
+                        'updated_at': row[6]
+                    }
+                return None
+            except Exception as e:
+                logger.error(f"获取商品知识摘要失败: {e}")
+                return None
+
+    def get_all_item_knowledge(self, cookie_id: str) -> list:
+        """获取指定账号的所有商品知识摘要"""
+        with self.lock:
+            try:
+                cursor = self.conn.cursor()
+                cursor.execute('''
+                SELECT ik.item_id, ik.summary, ik.faq_json, ik.conversation_count, 
+                       ik.message_count, ik.last_generated, ik.updated_at,
+                       aic.data AS item_data
+                FROM item_knowledge ik
+                LEFT JOIN ai_item_cache aic ON ik.item_id = aic.item_id
+                WHERE ik.cookie_id = ?
+                ORDER BY ik.updated_at DESC
+                ''', (cookie_id,))
+                results = []
+                for row in cursor.fetchall():
+                    item_title = ''
+                    if row[7]:
+                        try:
+                            import json
+                            data = json.loads(row[7])
+                            item_title = data.get('title', '')
+                        except:
+                            pass
+                    results.append({
+                        'item_id': row[0],
+                        'summary': row[1],
+                        'faq_json': row[2],
+                        'conversation_count': row[3],
+                        'message_count': row[4],
+                        'last_generated': row[5],
+                        'updated_at': row[6],
+                        'item_title': item_title
+                    })
+                return results
+            except Exception as e:
+                logger.error(f"获取所有商品知识摘要失败: {e}")
+                return []
+
+    def get_item_chat_history(self, item_id: str, cookie_id: str, limit: int = 200) -> list:
+        """获取同一商品的所有跨会话聊天记录（用于知识生成）"""
+        with self.lock:
+            try:
+                cursor = self.conn.cursor()
+                cursor.execute('''
+                SELECT chat_id, role, content, created_at
+                FROM ai_conversations 
+                WHERE item_id = ? AND cookie_id = ?
+                ORDER BY created_at DESC LIMIT ?
+                ''', (item_id, cookie_id, limit))
+                results = []
+                for row in cursor.fetchall():
+                    results.append({
+                        'chat_id': row[0],
+                        'role': row[1],
+                        'content': row[2],
+                        'created_at': row[3]
+                    })
+                return list(reversed(results))
+            except Exception as e:
+                logger.error(f"获取商品聊天历史失败: {e}")
+                return []
+
+    def get_items_needing_knowledge_update(self, cookie_id: str, min_new_messages: int = 10, 
+                                           max_age_hours: int = 6) -> list:
+        """获取需要更新知识摘要的商品列表
+        
+        条件：
+        1. 从未生成过知识摘要，且有足够的聊天记录
+        2. 上次生成后新增消息数超过阈值
+        3. 上次生成时间超过max_age_hours小时
+        """
+        with self.lock:
+            try:
+                cursor = self.conn.cursor()
+                # 获取该账号所有有聊天记录的商品及其消息数
+                cursor.execute('''
+                SELECT ac.item_id, COUNT(*) as msg_count, COUNT(DISTINCT ac.chat_id) as conv_count
+                FROM ai_conversations ac
+                WHERE ac.cookie_id = ? AND ac.item_id IS NOT NULL AND ac.item_id != ''
+                  AND ac.item_id NOT LIKE 'auto_%'
+                GROUP BY ac.item_id
+                HAVING msg_count >= ?
+                ''', (cookie_id, min_new_messages))
+                
+                items_with_chats = {row[0]: {'msg_count': row[1], 'conv_count': row[2]} for row in cursor.fetchall()}
+                
+                # 获取已有的知识摘要
+                cursor.execute('''
+                SELECT item_id, message_count, last_generated
+                FROM item_knowledge 
+                WHERE cookie_id = ?
+                ''', (cookie_id,))
+                
+                existing = {row[0]: {'message_count': row[1], 'last_generated': row[2]} for row in cursor.fetchall()}
+                
+                needs_update = []
+                for item_id, chat_info in items_with_chats.items():
+                    if item_id not in existing:
+                        # 从未生成过
+                        needs_update.append({
+                            'item_id': item_id,
+                            'reason': 'new',
+                            'msg_count': chat_info['msg_count'],
+                            'conv_count': chat_info['conv_count']
+                        })
+                    else:
+                        ex = existing[item_id]
+                        new_messages = chat_info['msg_count'] - ex['message_count']
+                        if new_messages >= min_new_messages:
+                            needs_update.append({
+                                'item_id': item_id,
+                                'reason': 'new_messages',
+                                'msg_count': chat_info['msg_count'],
+                                'conv_count': chat_info['conv_count'],
+                                'new_messages': new_messages
+                            })
+                
+                return needs_update
+            except Exception as e:
+                logger.error(f"获取需要更新知识的商品失败: {e}")
+                return []
+
     # -------------------- 默认回复操作 --------------------
     def save_default_reply(self, cookie_id: str, enabled: bool, reply_content: str = None, reply_once: bool = False, reply_image_url: str = None, item_id: str = None):
         """保存默认回复设置（支持账号级别和商品级别）
@@ -2426,6 +2689,7 @@ class DBManager:
                                         'item_info', 'ai_reply_settings', 'ai_conversations']
 
                         for table in related_tables:
+                            self._validate_table_name(table)
                             cursor.execute(f"SELECT * FROM {table} WHERE cookie_id IN ({placeholders})", user_cookie_ids)
                             columns = [description[0] for description in cursor.description]
                             rows = cursor.fetchall()
@@ -2443,6 +2707,7 @@ class DBManager:
                     ]
 
                     for table in tables:
+                        self._validate_table_name(table)
                         cursor.execute(f"SELECT * FROM {table}")
                         columns = [description[0] for description in cursor.description]
                         rows = cursor.fetchall()
@@ -2485,6 +2750,7 @@ class DBManager:
                                         'cookie_status', 'keywords', 'ai_conversations', 'ai_reply_settings']
 
                         for table in related_tables:
+                            self._validate_table_name(table)
                             cursor.execute(f"DELETE FROM {table} WHERE cookie_id IN ({placeholders})", user_cookie_ids)
 
                         # 删除用户的cookies
@@ -2498,6 +2764,7 @@ class DBManager:
                     ]
 
                     for table in tables:
+                        self._validate_table_name(table)
                         cursor.execute(f"DELETE FROM {table}")
 
                     # 清空系统设置（保留管理员密码）
@@ -2917,8 +3184,8 @@ class DBManager:
                 smtp_use_ssl = (self.get_system_setting('smtp_use_ssl') or 'false').lower() == 'true'
             except Exception as e:
                 logger.error(f"读取SMTP系统设置失败: {e}")
-                # 如果读取配置失败，使用API方式
-                return await self._send_email_via_api(email, subject, text_content)
+                # 安全修复：已移除外部邮件API，读取配置失败时直接返回
+                return False
 
             # 检查SMTP配置是否完整
             if smtp_server and smtp_port and smtp_user and smtp_password:
@@ -2928,9 +3195,9 @@ class DBManager:
                                                      smtp_server, smtp_port, smtp_user,
                                                      smtp_password, smtp_from, smtp_use_tls, smtp_use_ssl)
             else:
-                # 配置不完整，使用API方式发送
-                logger.info(f"SMTP配置不完整，使用API方式发送验证码邮件: {email}")
-                return await self._send_email_via_api(email, subject, text_content)
+                # 安全修复：已移除外部邮件API，SMTP配置不完整时无法发送
+                logger.warning(f"SMTP配置不完整，无法发送验证码邮件: {email}")
+                return False
 
         except Exception as e:
             logger.error(f"发送验证码邮件异常: {e}")
@@ -2970,41 +3237,7 @@ class DBManager:
             return True
         except Exception as e:
             logger.error(f"SMTP发送验证码邮件失败: {e}")
-            # SMTP发送失败，尝试使用API方式
-            logger.info(f"SMTP发送失败，尝试使用API方式发送: {email}")
-            return await self._send_email_via_api(email, subject, text_content)
-
-    async def _send_email_via_api(self, email: str, subject: str, text_content: str) -> bool:
-        """使用API方式发送邮件"""
-        try:
-            import aiohttp
-
-            # 使用GET请求发送邮件
-            api_url = "https://dy.zhinianboke.com/api/emailSend"
-            params = {
-                'subject': subject,
-                'receiveUser': email,
-                'sendHtml': text_content
-            }
-
-            async with aiohttp.ClientSession() as session:
-                try:
-                    logger.info(f"使用API发送验证码邮件: {email}")
-                    async with session.get(api_url, params=params, timeout=15) as response:
-                        response_text = await response.text()
-                        logger.info(f"邮件API响应: {response.status}")
-
-                        if response.status == 200:
-                            logger.info(f"验证码邮件发送成功(API): {email}")
-                            return True
-                        else:
-                            logger.error(f"API发送验证码邮件失败: {email}, 状态码: {response.status}, 响应: {response_text[:200]}")
-                            return False
-                except Exception as e:
-                    logger.error(f"API邮件发送异常: {email}, 错误: {e}")
-                    return False
-        except Exception as e:
-            logger.error(f"API邮件发送方法异常: {e}")
+            # 安全修复：已移除外部邮件API回退（dy.zhinianboke.com），仅使用SMTP发送
             return False
 
     # ==================== 卡券管理方法 ====================
@@ -3293,25 +3526,30 @@ class DBManager:
     # ==================== 自动发货规则方法 ====================
 
     def create_delivery_rule(self, keyword: str, card_id: int, delivery_count: int = 1,
-                           enabled: bool = True, description: str = None, user_id: int = None):
-        """创建发货规则"""
+                           enabled: bool = True, description: str = None, user_id: int = None,
+                           item_id: str = None, require_confirm: bool = False,
+                           confirm_message: str = None, confirm_keywords: str = '确认'):
+        """创建发货规则（支持商品绑定模式、确认发货）"""
         with self.lock:
             try:
                 cursor = self.conn.cursor()
                 cursor.execute('''
-                INSERT INTO delivery_rules (keyword, card_id, delivery_count, enabled, description, user_id)
-                VALUES (?, ?, ?, ?, ?, ?)
-                ''', (keyword, card_id, delivery_count, enabled, description, user_id))
+                INSERT INTO delivery_rules (keyword, card_id, delivery_count, enabled, description, user_id, item_id, require_confirm, confirm_message, confirm_keywords)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ''', (keyword, card_id, delivery_count, enabled, description, user_id, item_id, require_confirm, confirm_message, confirm_keywords))
                 self.conn.commit()
                 rule_id = cursor.lastrowid
-                logger.info(f"创建发货规则成功: {keyword} -> 卡券ID {card_id} (规则ID: {rule_id})")
+                if item_id:
+                    logger.info(f"创建发货规则成功: 商品{item_id} -> 卡券ID {card_id} (规则ID: {rule_id})")
+                else:
+                    logger.info(f"创建发货规则成功: {keyword} -> 卡券ID {card_id} (规则ID: {rule_id})")
                 return rule_id
             except Exception as e:
                 logger.error(f"创建发货规则失败: {e}")
                 raise
 
     def get_all_delivery_rules(self, user_id: int = None):
-        """获取所有发货规则"""
+        """获取所有发货规则（包含商品绑定信息）"""
         with self.lock:
             try:
                 cursor = self.conn.cursor()
@@ -3320,9 +3558,12 @@ class DBManager:
                     SELECT dr.id, dr.keyword, dr.card_id, dr.delivery_count, dr.enabled,
                            dr.description, dr.delivery_times, dr.created_at, dr.updated_at,
                            c.name as card_name, c.type as card_type,
-                           c.is_multi_spec, c.spec_name, c.spec_value
+                           c.is_multi_spec, c.spec_name, c.spec_value,
+                           dr.item_id, ii.item_title,
+                           dr.require_confirm, dr.confirm_message, dr.confirm_keywords
                     FROM delivery_rules dr
                     LEFT JOIN cards c ON dr.card_id = c.id
+                    LEFT JOIN item_info ii ON dr.item_id = ii.item_id
                     WHERE dr.user_id = ?
                     ORDER BY dr.created_at DESC
                     ''', (user_id,))
@@ -3331,9 +3572,12 @@ class DBManager:
                     SELECT dr.id, dr.keyword, dr.card_id, dr.delivery_count, dr.enabled,
                            dr.description, dr.delivery_times, dr.created_at, dr.updated_at,
                            c.name as card_name, c.type as card_type,
-                           c.is_multi_spec, c.spec_name, c.spec_value
+                           c.is_multi_spec, c.spec_name, c.spec_value,
+                           dr.item_id, ii.item_title,
+                           dr.require_confirm, dr.confirm_message, dr.confirm_keywords
                     FROM delivery_rules dr
                     LEFT JOIN cards c ON dr.card_id = c.id
+                    LEFT JOIN item_info ii ON dr.item_id = ii.item_id
                     ORDER BY dr.created_at DESC
                     ''')
 
@@ -3353,7 +3597,12 @@ class DBManager:
                         'card_type': row[10],
                         'is_multi_spec': bool(row[11]) if row[11] is not None else False,
                         'spec_name': row[12],
-                        'spec_value': row[13]
+                        'spec_value': row[13],
+                        'item_id': row[14],
+                        'item_title': row[15],
+                        'require_confirm': bool(row[16]) if row[16] is not None else False,
+                        'confirm_message': row[17],
+                        'confirm_keywords': row[18] or '确认'
                     })
 
                 return rules
@@ -3425,6 +3674,82 @@ class DBManager:
                 logger.error(f"根据关键字获取发货规则失败: {e}")
                 return []
 
+    def get_delivery_rules_by_item_id(self, item_id: str, spec_name: str = None, spec_value: str = None):
+        """根据商品ID获取匹配的发货规则（商品绑定模式）"""
+        with self.lock:
+            try:
+                cursor = self.conn.cursor()
+
+                if spec_name and spec_value:
+                    # 多规格匹配：item_id + spec_name + spec_value
+                    cursor.execute('''
+                    SELECT dr.id, dr.keyword, dr.card_id, dr.delivery_count, dr.enabled,
+                           dr.description, dr.delivery_times,
+                           c.name as card_name, c.type as card_type, c.api_config,
+                           c.text_content, c.data_content, c.image_url, c.enabled as card_enabled,
+                           c.description as card_description, c.delay_seconds as card_delay_seconds,
+                           c.is_multi_spec, c.spec_name, c.spec_value, dr.item_id
+                    FROM delivery_rules dr
+                    LEFT JOIN cards c ON dr.card_id = c.id
+                    WHERE dr.enabled = 1 AND c.enabled = 1
+                    AND dr.item_id = ?
+                    AND c.is_multi_spec = 1 AND c.spec_name = ? AND c.spec_value = ?
+                    ORDER BY dr.delivery_times ASC
+                    ''', (item_id, spec_name, spec_value))
+                else:
+                    # 普通匹配：仅 item_id
+                    cursor.execute('''
+                    SELECT dr.id, dr.keyword, dr.card_id, dr.delivery_count, dr.enabled,
+                           dr.description, dr.delivery_times,
+                           c.name as card_name, c.type as card_type, c.api_config,
+                           c.text_content, c.data_content, c.image_url, c.enabled as card_enabled,
+                           c.description as card_description, c.delay_seconds as card_delay_seconds,
+                           c.is_multi_spec, c.spec_name, c.spec_value, dr.item_id
+                    FROM delivery_rules dr
+                    LEFT JOIN cards c ON dr.card_id = c.id
+                    WHERE dr.enabled = 1 AND c.enabled = 1
+                    AND dr.item_id = ?
+                    ORDER BY dr.delivery_times ASC
+                    ''', (item_id,))
+
+                rules = []
+                for row in cursor.fetchall():
+                    api_config = row[9]
+                    if api_config:
+                        try:
+                            import json
+                            api_config = json.loads(api_config)
+                        except (json.JSONDecodeError, TypeError):
+                            pass
+
+                    rules.append({
+                        'id': row[0],
+                        'keyword': row[1],
+                        'card_id': row[2],
+                        'delivery_count': row[3],
+                        'enabled': bool(row[4]),
+                        'description': row[5],
+                        'delivery_times': row[6],
+                        'card_name': row[7],
+                        'card_type': row[8],
+                        'api_config': api_config,
+                        'text_content': row[10],
+                        'data_content': row[11],
+                        'image_url': row[12],
+                        'card_enabled': bool(row[13]),
+                        'card_description': row[14],
+                        'card_delay_seconds': row[15] or 0,
+                        'is_multi_spec': bool(row[16]) if row[16] is not None else False,
+                        'spec_name': row[17],
+                        'spec_value': row[18],
+                        'item_id': row[19]
+                    })
+
+                return rules
+            except Exception as e:
+                logger.error(f"根据商品ID获取发货规则失败: {e}")
+                return []
+
     def get_delivery_rule_by_id(self, rule_id: int, user_id: int = None):
         """根据ID获取发货规则（支持用户隔离）"""
         with self.lock:
@@ -3471,8 +3796,10 @@ class DBManager:
 
     def update_delivery_rule(self, rule_id: int, keyword: str = None, card_id: int = None,
                            delivery_count: int = None, enabled: bool = None,
-                           description: str = None, user_id: int = None):
-        """更新发货规则（支持用户隔离）"""
+                           description: str = None, user_id: int = None,
+                           item_id: str = None, require_confirm: bool = None,
+                           confirm_message: str = None, confirm_keywords: str = None):
+        """更新发货规则（支持用户隔离、商品绑定）"""
         with self.lock:
             try:
                 cursor = self.conn.cursor()
@@ -3496,6 +3823,18 @@ class DBManager:
                 if description is not None:
                     update_fields.append("description = ?")
                     params.append(description)
+                if item_id is not None:
+                    update_fields.append("item_id = ?")
+                    params.append(item_id)
+                if require_confirm is not None:
+                    update_fields.append("require_confirm = ?")
+                    params.append(require_confirm)
+                if confirm_message is not None:
+                    update_fields.append("confirm_message = ?")
+                    params.append(confirm_message)
+                if confirm_keywords is not None:
+                    update_fields.append("confirm_keywords = ?")
+                    params.append(confirm_keywords)
 
                 if not update_fields:
                     return True  # 没有需要更新的字段
@@ -3708,6 +4047,109 @@ class DBManager:
                 logger.error(f"删除发货规则失败: {e}")
                 self.conn.rollback()
                 raise
+
+    # ========== 待确认发货 (pending_deliveries) ==========
+
+    def create_pending_delivery(self, order_id: str, chat_id: str, item_id: str,
+                                cookie_id: str, send_user_id: str, send_user_name: str = None,
+                                rule_id: int = None, confirm_message: str = None,
+                                confirm_keywords: str = '确认') -> bool:
+        """创建待确认发货记录"""
+        with self.lock:
+            try:
+                cursor = self.conn.cursor()
+                cursor.execute('''
+                INSERT OR REPLACE INTO pending_deliveries
+                (order_id, chat_id, item_id, cookie_id, send_user_id, send_user_name,
+                 rule_id, confirm_message, confirm_keywords, status, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', CURRENT_TIMESTAMP)
+                ''', (order_id, chat_id, item_id, cookie_id, send_user_id, send_user_name,
+                      rule_id, confirm_message, confirm_keywords))
+                self.conn.commit()
+                logger.info(f"创建待确认发货记录: order_id={order_id}, chat_id={chat_id}")
+                return True
+            except Exception as e:
+                logger.error(f"创建待确认发货记录失败: {e}")
+                self.conn.rollback()
+                return False
+
+    def get_pending_delivery_by_chat(self, chat_id: str, cookie_id: str) -> dict:
+        """根据chat_id查询待确认发货记录"""
+        with self.lock:
+            try:
+                cursor = self.conn.cursor()
+                cursor.execute('''
+                SELECT id, order_id, chat_id, item_id, cookie_id, send_user_id,
+                       send_user_name, rule_id, confirm_message, confirm_keywords,
+                       status, created_at, confirmed_at
+                FROM pending_deliveries
+                WHERE chat_id = ? AND cookie_id = ? AND status = 'pending'
+                ORDER BY created_at DESC LIMIT 1
+                ''', (chat_id, cookie_id))
+                row = cursor.fetchone()
+                if row:
+                    return {
+                        'id': row[0], 'order_id': row[1], 'chat_id': row[2],
+                        'item_id': row[3], 'cookie_id': row[4], 'send_user_id': row[5],
+                        'send_user_name': row[6], 'rule_id': row[7],
+                        'confirm_message': row[8], 'confirm_keywords': row[9],
+                        'status': row[10], 'created_at': row[11], 'confirmed_at': row[12]
+                    }
+                return None
+            except Exception as e:
+                logger.error(f"查询待确认发货记录失败: {e}")
+                return None
+
+    def confirm_pending_delivery(self, pending_id: int) -> bool:
+        """确认待发货记录"""
+        with self.lock:
+            try:
+                cursor = self.conn.cursor()
+                cursor.execute('''
+                UPDATE pending_deliveries
+                SET status = 'confirmed', confirmed_at = CURRENT_TIMESTAMP
+                WHERE id = ? AND status = 'pending'
+                ''', (pending_id,))
+                self.conn.commit()
+                return cursor.rowcount > 0
+            except Exception as e:
+                logger.error(f"确认待发货记录失败: {e}")
+                self.conn.rollback()
+                return False
+
+    def delete_pending_delivery(self, pending_id: int) -> bool:
+        """删除待确认发货记录"""
+        with self.lock:
+            try:
+                cursor = self.conn.cursor()
+                cursor.execute('DELETE FROM pending_deliveries WHERE id = ?', (pending_id,))
+                self.conn.commit()
+                return cursor.rowcount > 0
+            except Exception as e:
+                logger.error(f"删除待确认发货记录失败: {e}")
+                self.conn.rollback()
+                return False
+
+    def cleanup_expired_pending_deliveries(self, timeout_hours: int = 24) -> int:
+        """清理超时的待确认发货记录"""
+        with self.lock:
+            try:
+                cursor = self.conn.cursor()
+                cursor.execute('''
+                UPDATE pending_deliveries
+                SET status = 'expired'
+                WHERE status = 'pending'
+                AND created_at < datetime('now', ? || ' hours')
+                ''', (f'-{timeout_hours}',))
+                count = cursor.rowcount
+                self.conn.commit()
+                if count > 0:
+                    logger.info(f"清理了 {count} 条超时的待确认发货记录")
+                return count
+            except Exception as e:
+                logger.error(f"清理超时待确认发货记录失败: {e}")
+                self.conn.rollback()
+                return 0
 
     def consume_batch_data(self, card_id: int):
         """消费批量数据的第一条记录（线程安全）"""
@@ -4554,6 +4996,9 @@ class DBManager:
             try:
                 cursor = self.conn.cursor()
 
+                # 安全修复：验证表名
+                table_name = self._validate_table_name(table_name)
+
                 # 获取表结构
                 cursor.execute(f"PRAGMA table_info({table_name})")
                 columns_info = cursor.fetchall()
@@ -4595,10 +5040,12 @@ class DBManager:
                         return False
 
                 # 检查订单是否已存在
-                cursor.execute("SELECT order_id FROM orders WHERE order_id = ?", (order_id,))
+                cursor.execute("SELECT order_id, buyer_id FROM orders WHERE order_id = ?", (order_id,))
                 existing = cursor.fetchone()
 
                 if existing:
+                    existing_buyer_id = existing[1] if existing[1] else None
+
                     # 更新现有订单
                     update_fields = []
                     update_values = []
@@ -4606,9 +5053,21 @@ class DBManager:
                     if item_id is not None:
                         update_fields.append("item_id = ?")
                         update_values.append(item_id)
+
+                    # 修复：如果旧的buyer_id是无效值（unknown_user/unknown），用新的有效值覆盖
                     if buyer_id is not None:
-                        update_fields.append("buyer_id = ?")
-                        update_values.append(buyer_id)
+                        should_update_buyer = True
+                        # 如果新值也是无效的，且旧值是有效的，跳过更新
+                        invalid_buyer_ids = {'unknown_user', 'unknown', '', None}
+                        if buyer_id in invalid_buyer_ids and existing_buyer_id not in invalid_buyer_ids:
+                            should_update_buyer = False
+                            logger.info(f"保留已有的有效买家ID: {existing_buyer_id}，跳过无效值: {buyer_id}")
+                        if should_update_buyer:
+                            update_fields.append("buyer_id = ?")
+                            update_values.append(buyer_id)
+                            if existing_buyer_id in invalid_buyer_ids and buyer_id not in invalid_buyer_ids:
+                                logger.info(f"订单 {order_id} 买家ID从 '{existing_buyer_id}' 更新为有效值: {buyer_id}")
+
                     if spec_name is not None:
                         update_fields.append("spec_name = ?")
                         update_values.append(spec_name)
@@ -4810,6 +5269,12 @@ class DBManager:
 
                 primary_key = primary_key_map.get(table_name, 'id')
 
+                # 安全修复：验证表名和主键名
+                table_name = self._validate_table_name(table_name)
+                import re as _re
+                if not _re.match(r'^[a-zA-Z_][a-zA-Z0-9_]*$', primary_key):
+                    raise ValueError(f"非法主键名: {primary_key}")
+
                 # 删除记录
                 cursor.execute(f"DELETE FROM {table_name} WHERE {primary_key} = ?", (record_id,))
 
@@ -4831,6 +5296,9 @@ class DBManager:
         with self.lock:
             try:
                 cursor = self.conn.cursor()
+
+                # 安全修复：验证表名
+                table_name = self._validate_table_name(table_name)
 
                 # 清空表数据
                 cursor.execute(f"DELETE FROM {table_name}")
@@ -5355,6 +5823,168 @@ class DBManager:
         except Exception as e:
             logger.error(f"清理历史数据时出错: {e}")
             return {'error': str(e)}
+
+    # ==================== 消息管理查询方法 ====================
+
+    def save_conversation_record(self, chat_id: str, cookie_id: str,
+                                  user_id: str, item_id: str,
+                                  role: str, content: str,
+                                  intent: str = None, image_url: str = None):
+        """保存对话记录到 ai_conversations 表"""
+        try:
+            with self.lock:
+                cursor = self.conn.cursor()
+                cursor.execute('''
+                INSERT INTO ai_conversations 
+                (cookie_id, chat_id, user_id, item_id, role, content, intent, image_url)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ''', (cookie_id, chat_id, user_id, item_id, role, content, intent, image_url))
+                self.conn.commit()
+        except Exception as e:
+            logger.error(f"保存对话记录失败: {e}")
+
+    def get_conversations_list(self, user_id: int, cookie_id: str = None,
+                                page: int = 1, page_size: int = 20,
+                                search: str = None):
+        """获取会话列表（按 chat_id 分组，按最新消息时间倒序）"""
+        with self.lock:
+            try:
+                cursor = self.conn.cursor()
+
+                # 获取用户的所有 cookie_ids
+                if cookie_id:
+                    cookie_ids = [cookie_id]
+                else:
+                    cursor.execute("SELECT id FROM cookies WHERE user_id = ?", (user_id,))
+                    cookie_ids = [row[0] for row in cursor.fetchall()]
+
+                if not cookie_ids:
+                    return {'conversations': [], 'total': 0, 'total_pages': 0, 'page': page}
+
+                placeholders = ','.join('?' * len(cookie_ids))
+
+                # 搜索条件
+                search_condition = ""
+                search_params = []
+                if search:
+                    search_condition = "AND content LIKE ?"
+                    search_params = [f'%{search}%']
+
+                # 子查询：按 chat_id 分组，获取最新消息
+                query = f"""
+                    SELECT 
+                        ac.chat_id,
+                        ac.cookie_id,
+                        ac.user_id,
+                        ac.item_id,
+                        ac.content AS last_message,
+                        ac.role AS last_role,
+                        ac.created_at AS last_time,
+                        msg_counts.total_count
+                    FROM ai_conversations ac
+                    INNER JOIN (
+                        SELECT chat_id, MAX(id) AS max_id, COUNT(*) AS total_count
+                        FROM ai_conversations
+                        WHERE cookie_id IN ({placeholders}) {search_condition}
+                        GROUP BY chat_id
+                    ) msg_counts ON ac.id = msg_counts.max_id
+                    ORDER BY ac.created_at DESC
+                    LIMIT ? OFFSET ?
+                """
+                offset = (page - 1) * page_size
+                params = list(cookie_ids) + search_params + [page_size, offset]
+                cursor.execute(query, params)
+                rows = cursor.fetchall()
+
+                conversations = []
+                for row in rows:
+                    conversations.append({
+                        'chat_id': row[0],
+                        'cookie_id': row[1],
+                        'user_id': row[2],
+                        'item_id': row[3],
+                        'last_message': row[4],
+                        'last_role': row[5],
+                        'last_time': row[6],
+                        'message_count': row[7]
+                    })
+
+                # 获取总会话数
+                count_query = f"""
+                    SELECT COUNT(DISTINCT chat_id)
+                    FROM ai_conversations
+                    WHERE cookie_id IN ({placeholders}) {search_condition}
+                """
+                count_params = list(cookie_ids) + search_params
+                cursor.execute(count_query, count_params)
+                total = cursor.fetchone()[0]
+
+                import math
+                total_pages = math.ceil(total / page_size) if page_size > 0 else 0
+
+                return {
+                    'conversations': conversations,
+                    'total': total,
+                    'total_pages': total_pages,
+                    'page': page
+                }
+
+            except Exception as e:
+                logger.error(f"获取会话列表失败: {e}")
+                return {'conversations': [], 'total': 0, 'total_pages': 0, 'page': page}
+
+    def get_conversation_messages(self, chat_id: str, page: int = 1, page_size: int = 50):
+        """获取指定会话的所有消息"""
+        with self.lock:
+            try:
+                cursor = self.conn.cursor()
+
+                # 获取总数
+                cursor.execute(
+                    "SELECT COUNT(*) FROM ai_conversations WHERE chat_id = ?",
+                    (chat_id,)
+                )
+                total = cursor.fetchone()[0]
+
+                import math
+                total_pages = math.ceil(total / page_size) if page_size > 0 else 0
+
+                # 获取消息（按时间正序，最新的在最后）
+                offset = (page - 1) * page_size
+                cursor.execute("""
+                    SELECT id, cookie_id, chat_id, user_id, item_id,
+                           role, content, intent, created_at, image_url
+                    FROM ai_conversations
+                    WHERE chat_id = ?
+                    ORDER BY created_at ASC
+                    LIMIT ? OFFSET ?
+                """, (chat_id, page_size, offset))
+
+                messages = []
+                for row in cursor.fetchall():
+                    messages.append({
+                        'id': row[0],
+                        'cookie_id': row[1],
+                        'chat_id': row[2],
+                        'user_id': row[3],
+                        'item_id': row[4],
+                        'role': row[5],
+                        'content': row[6],
+                        'intent': row[7],
+                        'created_at': row[8],
+                        'image_url': row[9]
+                    })
+
+                return {
+                    'messages': messages,
+                    'total': total,
+                    'total_pages': total_pages,
+                    'page': page
+                }
+
+            except Exception as e:
+                logger.error(f"获取会话消息失败: {e}")
+                return {'messages': [], 'total': 0, 'total_pages': 0, 'page': page}
 
 
 # 全局单例

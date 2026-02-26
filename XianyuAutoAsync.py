@@ -450,19 +450,23 @@ class XianyuLive:
             self.cookie_refresh_task = None
             logger.info(f"【{self.cookie_id}】后台任务引用已全部重置")
 
-    def _calculate_retry_delay(self, error_msg: str) -> int:
-        """根据错误类型和失败次数计算重试延迟"""
+    def _calculate_retry_delay(self, error_msg: str) -> float:
+        """根据错误类型和失败次数计算重试延迟（带随机jitter）"""
+        import random
         # WebSocket意外断开 - 短延迟
         if "no close frame received or sent" in error_msg:
-            return min(3 * self.connection_failures, 15)
+            base = min(3 * self.connection_failures, 15)
         
         # 网络连接问题 - 长延迟
         elif "Connection refused" in error_msg or "timeout" in error_msg.lower():
-            return min(10 * self.connection_failures, 60)
+            base = min(10 * self.connection_failures, 60)
         
         # 其他未知错误 - 中等延迟
         else:
-            return min(5 * self.connection_failures, 30)
+            base = min(5 * self.connection_failures, 30)
+        
+        # 至少等待2秒，并添加0~3秒随机jitter防止多账号同时重连
+        return max(2, base) + random.uniform(0, 3)
 
     def _cleanup_instance_caches(self):
         """清理实例级别的缓存，防止内存泄漏"""
@@ -650,21 +654,21 @@ class XianyuLive:
         logger.info(f"【{cookie_id}】用户ID: {self.myid}")
         self.device_id = generate_device_id(self.myid)
 
-        # 心跳相关配置
-        self.heartbeat_interval = HEARTBEAT_INTERVAL
-        self.heartbeat_timeout = HEARTBEAT_TIMEOUT
+        # 心跳相关配置（优化：更快检测断连）
+        self.heartbeat_interval = min(HEARTBEAT_INTERVAL, 10)  # 最多10秒
+        self.heartbeat_timeout = min(HEARTBEAT_TIMEOUT, 20)    # 最多20秒
         self.last_heartbeat_time = 0
         self.last_heartbeat_response = 0
         self.heartbeat_task = None
         self.ws = None
 
         # Token刷新相关配置
-        self.token_refresh_interval = TOKEN_REFRESH_INTERVAL
-        self.token_retry_interval = TOKEN_RETRY_INTERVAL
+        self.token_refresh_interval = min(TOKEN_REFRESH_INTERVAL, 3600)  # 最多1小时刷新一次
+        self.token_retry_interval = min(TOKEN_RETRY_INTERVAL, 300)      # 最多5分钟重试
         self.last_token_refresh_time = 0
         self.current_token = None
         self.token_refresh_task = None
-        self.connection_restart_flag = False  # 连接重启标志
+        self.connection_restart_flag = False  # 连接重启标志（优化：Token刷新后立即重连）
 
         # 通知防重复机制
         self.last_notification_time = {}  # 记录每种通知类型的最后发送时间
@@ -714,8 +718,9 @@ class XianyuLive:
 
         # WebSocket连接监控
         self.connection_state = ConnectionState.DISCONNECTED  # 连接状态
+        self.manual_token = False  # 标记Token是否为手动设置（防止被自动刷新覆盖）
         self.connection_failures = 0  # 连续连接失败次数
-        self.max_connection_failures = 5  # 最大连续失败次数
+        self.max_connection_failures = 8  # 最大连续失败次数（优化：多给几次重连机会）
         self.last_successful_connection = 0  # 上次成功连接时间
         self.last_state_change_time = time.time()  # 上次状态变化时间
 
@@ -1108,6 +1113,42 @@ class XianyuLive:
             # 订单ID已提取，将在自动发货时进行确认发货处理
             logger.info(f'[{msg_time}] 【{self.cookie_id}】提取到订单ID: {order_id}，将在自动发货时处理确认发货')
 
+            # === 订单状态二次验证：检查数据库中该订单的当前状态 ===
+            try:
+                from db_manager import db_manager
+                existing_order = db_manager.get_order_by_id(order_id)
+                if existing_order:
+                    current_status = existing_order.get('order_status', 'unknown')
+                    # 如果订单已经是 shipped/completed/cancelled，跳过自动发货
+                    if current_status in ('shipped', 'completed', 'cancelled'):
+                        logger.info(f'[{msg_time}] 【{self.cookie_id}】⏭️ 订单 {order_id} 当前状态为 {current_status}，跳过自动发货')
+                        return
+                    logger.info(f'[{msg_time}] 【{self.cookie_id}】📋 订单 {order_id} 当前状态: {current_status}，允许自动发货')
+            except Exception as e:
+                logger.warning(f'[{msg_time}] 【{self.cookie_id}】检查订单状态失败: {self._safe_str(e)}，继续尝试发货')
+
+            # 更新订单信息并标记为待发货状态
+            if send_user_id and send_user_id not in ('unknown', 'unknown_user', ''):
+                try:
+                    from db_manager import db_manager
+                    db_manager.insert_or_update_order(
+                        order_id=order_id,
+                        item_id=item_id,
+                        buyer_id=send_user_id,
+                        cookie_id=self.cookie_id
+                    )
+                    # 更新订单状态为待发货
+                    if self.order_status_handler:
+                        self.order_status_handler.update_order_status(
+                            order_id=order_id,
+                            new_status='pending_ship',
+                            cookie_id=self.cookie_id,
+                            context='收到付款消息，标记为待发货'
+                        )
+                    logger.info(f'[{msg_time}] 【{self.cookie_id}】已更新订单 {order_id} 状态为 pending_ship (买家: {send_user_id})')
+                except Exception as e:
+                    logger.warning(f'[{msg_time}] 【{self.cookie_id}】更新订单信息失败: {self._safe_str(e)}')
+
             # 使用订单ID作为锁的键
             lock_key = order_id
 
@@ -1151,8 +1192,50 @@ class XianyuLive:
 
                     logger.info(f"【{self.cookie_id}】准备自动发货: item_id={item_id}, item_title={item_title}")
 
-                    # 检查是否需要多数量发货
                     from db_manager import db_manager
+
+                    # === 确认发货检查：检查该商品的发货规则是否需要买家确认 ===
+                    try:
+                        confirm_rules = db_manager.get_delivery_rules_by_item_id(item_id)
+                        if not confirm_rules:
+                            # 尝试关键词匹配
+                            confirm_rules = db_manager.get_delivery_rules_by_keyword(item_title or item_id)
+                        
+                        # 只检查第一条匹配规则
+                        if confirm_rules and len(confirm_rules) == 1:
+                            confirm_rule = confirm_rules[0]
+                            if confirm_rule.get('require_confirm'):
+                                # 需要确认 → 发送确认消息 → 存入 pending_deliveries → 返回
+                                confirm_msg = confirm_rule.get('confirm_message') or '您好！您购买的商品为虚拟商品，发货后不支持退换。请回复「确认」后我们将立即发送卡券信息。'
+                                confirm_kw = confirm_rule.get('confirm_keywords') or '确认'
+                                
+                                # 检查是否已有待确认记录（避免重复发送）
+                                existing_pending = db_manager.get_pending_delivery_by_chat(chat_id, self.cookie_id)
+                                if existing_pending:
+                                    logger.info(f'[{msg_time}] 【{self.cookie_id}】订单 {order_id} 已有待确认记录，跳过重复发送确认消息')
+                                    return
+                                
+                                # 发送确认消息
+                                await self.send_msg(websocket, chat_id, send_user_id, confirm_msg)
+                                logger.info(f'[{msg_time}] 【{self.cookie_id}】📩 已发送确认消息，等待买家回复「{confirm_kw}」')
+                                
+                                # 保存待确认发货记录
+                                db_manager.create_pending_delivery(
+                                    order_id=order_id,
+                                    chat_id=chat_id,
+                                    item_id=item_id,
+                                    cookie_id=self.cookie_id,
+                                    send_user_id=send_user_id,
+                                    send_user_name=send_user_name,
+                                    rule_id=confirm_rule.get('id'),
+                                    confirm_message=confirm_msg,
+                                    confirm_keywords=confirm_kw
+                                )
+                                return
+                    except Exception as confirm_check_e:
+                        logger.warning(f'[{msg_time}] 【{self.cookie_id}】检查确认发货设置失败: {self._safe_str(confirm_check_e)}，继续正常发货')
+
+                    # 检查是否需要多数量发货
                     quantity_to_send = 1  # 默认发送1个
 
                     # 检查商品是否开启了多数量发货
@@ -1203,6 +1286,19 @@ class XianyuLive:
                     if delivery_contents:
                         # 标记已发货（防重复）- 基于订单ID
                         self.mark_delivery_sent(order_id)
+
+                        # === 更新订单状态为已发货 ===
+                        try:
+                            if self.order_status_handler:
+                                self.order_status_handler.update_order_status(
+                                    order_id=order_id,
+                                    new_status='shipped',
+                                    cookie_id=self.cookie_id,
+                                    context=f'自动发货成功，共发送 {len(delivery_contents)} 条内容'
+                                )
+                                logger.info(f'[{msg_time}] 【{self.cookie_id}】✅ 订单 {order_id} 状态已更新为 shipped')
+                        except Exception as e:
+                            logger.warning(f'[{msg_time}] 【{self.cookie_id}】更新订单发货状态失败: {self._safe_str(e)}')
 
                         # 标记锁为持有状态，并启动延迟释放任务
                         self._lock_hold_info[lock_key] = {
@@ -1281,6 +1377,41 @@ class XianyuLive:
         except Exception as e:
             logger.error(f"统一自动发货处理异常: {self._safe_str(e)}")
 
+
+    async def _handle_confirmed_delivery(self, websocket, chat_id: str, item_id: str,
+                                          order_id: str, send_user_id: str,
+                                          send_user_name: str, msg_time: str):
+        """买家确认后执行实际发货"""
+        try:
+            logger.info(f'[{msg_time}] 【{self.cookie_id}】买家已确认，开始执行发货: item_id={item_id}')
+
+            item_title = "待获取商品信息"
+            delivery_content = await self._auto_delivery(item_id, item_title, order_id, send_user_id)
+
+            if delivery_content:
+                # 检查是否包含图片
+                if isinstance(delivery_content, str) and delivery_content.startswith('[IMAGE]'):
+                    image_url = delivery_content.replace('[IMAGE]', '').strip()
+                    try:
+                        await self.send_image_msg(websocket, chat_id, send_user_id, image_url)
+                        logger.info(f'[{msg_time}] 【确认发货】已向 {send_user_name} 发送图片发货内容')
+                    except Exception as img_e:
+                        logger.error(f'发送图片发货内容失败: {self._safe_str(img_e)}，尝试发送文本')
+                        await self.send_msg(websocket, chat_id, send_user_id, f"发货内容（图片发送失败）: {image_url}")
+                else:
+                    await self.send_msg(websocket, chat_id, send_user_id, delivery_content)
+                    logger.info(f'[{msg_time}] 【确认发货】已向 {send_user_name} 发送发货内容')
+
+                # 发送成功通知
+                await self.send_delivery_failure_notification(send_user_name, send_user_id, item_id, "确认后发货成功", chat_id)
+            else:
+                logger.warning(f'[{msg_time}] 【确认发货】未找到匹配的发货规则或获取发货内容失败')
+                await self.send_msg(websocket, chat_id, send_user_id, "抱歉，获取发货内容失败，请联系客服处理。")
+                await self.send_delivery_failure_notification(send_user_name, send_user_id, item_id, "确认后发货失败：未找到内容", chat_id)
+
+        except Exception as e:
+            logger.error(f'[{msg_time}] 【{self.cookie_id}】确认后发货异常: {self._safe_str(e)}')
+            await self.send_delivery_failure_notification(send_user_name, send_user_id, item_id, f"确认后发货异常: {str(e)}", chat_id)
 
 
     async def refresh_token(self, captcha_retry_count: int = 0):
@@ -1606,8 +1737,11 @@ class XianyuLive:
 
                     logger.error(f"【{self.cookie_id}】Token刷新失败: {res_json}")
 
-                    # 清空当前token，确保下次重试时重新获取
-                    self.current_token = None
+                    # 清空当前token，确保下次重试时重新获取（但保留手动设置的token）
+                    if self.manual_token:
+                        logger.info(f"【{self.cookie_id}】保留手动设置的Token，不清空")
+                    else:
+                        self.current_token = None
 
                     # 只有在没有发送过通知的情况下才发送Token刷新失败通知
                     # 并且WebSocket未连接时才发送（已连接说明只是暂时失败）
@@ -1631,8 +1765,11 @@ class XianyuLive:
         except Exception as e:
             logger.error(f"Token刷新异常: {self._safe_str(e)}")
 
-            # 清空当前token，确保下次重试时重新获取
-            self.current_token = None
+            # 清空当前token，确保下次重试时重新获取（但保留手动设置的token）
+            if self.manual_token:
+                logger.info(f"【{self.cookie_id}】保留手动设置的Token，不清空")
+            else:
+                self.current_token = None
 
             # 只有在没有发送过通知的情况下才发送Token刷新异常通知
             # 并且WebSocket未连接时才发送（已连接说明只是暂时失败）
@@ -4596,36 +4733,48 @@ class XianyuLive:
                     logger.error(f"获取订单规格信息失败: {self._safe_str(e)}，将跳过自动发货")
                     return None
 
-            # 智能匹配发货规则：多规格商品只匹配多规格卡券，非多规格商品只匹配非多规格卡券
+            # 智能匹配发货规则：优先使用商品ID绑定模式，兼容兜底关键词匹配
             delivery_rules = []
 
             if is_multi_spec:
-                # 多规格商品：只匹配多规格发货规则
+                # 多规格商品
                 if spec_name and spec_value:
-                    logger.info(f"多规格商品，尝试匹配多规格发货规则: {search_text[:50]}... [{spec_name}:{spec_value}]")
-                    delivery_rules = db_manager.get_delivery_rules_by_keyword_and_spec(search_text, spec_name, spec_value)
-                    # 过滤只保留多规格卡券
+                    # 优先：通过 item_id + spec 匹配
+                    logger.info(f"多规格商品，尝试通过商品ID绑定匹配: item_id={item_id} [{spec_name}:{spec_value}]")
+                    delivery_rules = db_manager.get_delivery_rules_by_item_id(item_id, spec_name, spec_value)
                     delivery_rules = [r for r in delivery_rules if r.get('is_multi_spec')]
-                    
+
+                    # 兜底：关键词匹配
+                    if not delivery_rules and search_text:
+                        logger.info(f"商品ID绑定未匹配，尝试关键词兜底: {search_text[:50]}...")
+                        delivery_rules = db_manager.get_delivery_rules_by_keyword_and_spec(search_text, spec_name, spec_value)
+                        delivery_rules = [r for r in delivery_rules if r.get('is_multi_spec')]
+
                     if delivery_rules:
                         logger.info(f"✅ 找到匹配的多规格发货规则: {len(delivery_rules)}个")
                     else:
-                        logger.warning(f"❌ 多规格商品未找到匹配的多规格发货规则，跳过自动发货")
+                        logger.warning(f"❌ 多规格商品未找到匹配的发货规则，跳过自动发货")
                         return None
                 else:
                     logger.warning(f"❌ 多规格商品但无规格信息，跳过自动发货")
                     return None
             else:
-                # 非多规格商品：只匹配非多规格发货规则
-                logger.info(f"非多规格商品，尝试匹配普通发货规则: {search_text[:50]}...")
-                delivery_rules = db_manager.get_delivery_rules_by_keyword(search_text)
-                # 过滤只保留非多规格卡券
+                # 非多规格商品
+                # 优先：通过 item_id 匹配
+                logger.info(f"非多规格商品，尝试通过商品ID绑定匹配: item_id={item_id}")
+                delivery_rules = db_manager.get_delivery_rules_by_item_id(item_id)
                 delivery_rules = [r for r in delivery_rules if not r.get('is_multi_spec')]
-                
+
+                # 兜底：关键词匹配
+                if not delivery_rules and search_text:
+                    logger.info(f"商品ID绑定未匹配，尝试关键词兜底: {search_text[:50]}...")
+                    delivery_rules = db_manager.get_delivery_rules_by_keyword(search_text)
+                    delivery_rules = [r for r in delivery_rules if not r.get('is_multi_spec')]
+
                 if delivery_rules:
                     logger.info(f"✅ 找到匹配的普通发货规则: {len(delivery_rules)}个")
                 else:
-                    logger.warning(f"❌ 非多规格商品未找到匹配的普通发货规则，跳过自动发货")
+                    logger.warning(f"❌ 非多规格商品未找到匹配的发货规则，跳过自动发货")
                     return None
 
             # 检查匹配到的卡券数量，只有唯一匹配时才自动发货
@@ -4635,12 +4784,13 @@ class XianyuLive:
                 return None
 
             if not delivery_rules:
-                logger.warning(f"未找到匹配的发货规则: {search_text[:50]}...")
+                logger.warning(f"未找到匹配的发货规则: item_id={item_id}")
                 return None
 
             # 使用唯一匹配的规则
             rule = delivery_rules[0]
-            logger.info(f"✅ 唯一匹配发货规则: {rule['keyword']} -> {rule['card_name']} ({rule['card_type']})")
+            match_source = "商品绑定" if rule.get('item_id') else "关键词"
+            logger.info(f"✅ 唯一匹配发货规则({match_source}): {rule.get('item_id') or rule['keyword']} -> {rule['card_name']} ({rule['card_type']})")
 
             # 保存商品信息到数据库（需要有商品标题才保存）
             # 尝试获取商品标题
@@ -5074,10 +5224,13 @@ class XianyuLive:
                                 except Exception as close_e:
                                     logger.warning(f"【{self.cookie_id}】关闭WebSocket时出错: {self._safe_str(close_e)}")
                             
-                            # 退出Token刷新循环，让main循环重新建立连接
+                            # 优化：不退出循环，继续等待下一次刷新周期
                             # 后台任务（心跳、清理等）继续运行
-                            logger.info(f"【{self.cookie_id}】Token刷新完成，WebSocket将使用新Token重新连接")
-                            break
+                            logger.info(f"【{self.cookie_id}】Token刷新完成，设置重连标志，WebSocket将使用新Token重新连接")
+                            # 优化：设置重启标志，让主循环跳过等待延迟立即重连
+                            self.connection_restart_flag = True
+                            await self._interruptible_sleep(60)
+                            continue
                         else:
                             # 根据上一次刷新状态决定日志级别（冷却/已重启为正常情况）
                             if getattr(self, 'last_token_refresh_status', None) in ("skipped_cooldown", "restarted_after_cookie_refresh"):
@@ -5085,8 +5238,11 @@ class XianyuLive:
                             else:
                                 logger.error(f"【{self.cookie_id}】Token刷新失败，将在{self.token_retry_interval // 60}分钟后重试")
 
-                            # 清空当前token，确保下次重试时重新获取
-                            self.current_token = None
+                            # 清空当前token，确保下次重试时重新获取（但保留手动设置的token）
+                            if self.manual_token:
+                                logger.info(f"【{self.cookie_id}】保留手动设置的Token，不清空")
+                            else:
+                                self.current_token = None
 
                             # 发送Token刷新失败通知
                             await self.send_token_refresh_notification("Token定时刷新失败，将自动重试", "token_scheduled_refresh_failed")
@@ -5183,13 +5339,26 @@ class XianyuLive:
         await ws.send(json.dumps(msg))
 
     async def init(self, ws):
-        # 如果没有token或者token过期，获取新token
+        # 如果没有token或token过期，尝试获取/刷新
         token_refresh_attempted = False
-        if not self.current_token or (time.time() - self.last_token_refresh_time) >= self.token_refresh_interval:
-            logger.info(f"【{self.cookie_id}】获取初始token...")
+        if not self.current_token:
+            logger.info(f"【{self.cookie_id}】无Token，获取初始token...")
             token_refresh_attempted = True
-
             await self.refresh_token()
+            # 自动刷新成功后清除手动标记
+            if self.current_token:
+                self.manual_token = False
+        elif (time.time() - self.last_token_refresh_time) >= self.token_refresh_interval:
+            logger.info(f"【{self.cookie_id}】Token已过期，刷新token...（当前{'手动设置' if self.manual_token else '自动获取'}的Token将在成功后被替换）")
+            old_token = self.current_token
+            token_refresh_attempted = True
+            await self.refresh_token()
+            # 自动刷新成功后清除手动标记
+            if self.current_token and self.current_token != old_token:
+                self.manual_token = False
+                logger.info(f"【{self.cookie_id}】Token已自动更新，清除手动标记")
+        else:
+            logger.info(f"【{self.cookie_id}】使用现有Token（{'手动设置' if self.manual_token else '自动获取'}）")
 
         if not self.current_token:
             logger.error("无法获取有效token，初始化失败")
@@ -5260,9 +5429,9 @@ class XianyuLive:
             raise
 
     async def heartbeat_loop(self, ws):
-        """心跳循环"""
-        consecutive_failures = 0
-        max_failures = 3  # 连续失败3次后停止心跳
+        """心跳循环（优化：每秒轮询检测超时，参考 XianyuAutoAgent）"""
+        consecutive_send_failures = 0
+        max_send_failures = 3  # 发送失败3次后停止
 
         try:
             while True:
@@ -5278,32 +5447,44 @@ class XianyuLive:
                         logger.warning(f"【{self.cookie_id}】WebSocket连接已关闭，停止心跳循环")
                         break
 
-                    await self.send_heartbeat(ws)
-                    consecutive_failures = 0  # 重置失败计数
+                    current_time = time.time()
 
-                    await self._interruptible_sleep(self.heartbeat_interval)
+                    # 检查是否需要发送心跳
+                    if current_time - self.last_heartbeat_time >= self.heartbeat_interval:
+                        try:
+                            await self.send_heartbeat(ws)
+                            consecutive_send_failures = 0
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as e:
+                            consecutive_send_failures += 1
+                            logger.error(f"心跳发送失败 ({consecutive_send_failures}/{max_send_failures}): {self._safe_str(e)}")
+                            if consecutive_send_failures >= max_send_failures:
+                                logger.error(f"【{self.cookie_id}】心跳连续发送失败{max_send_failures}次，主动关闭WebSocket触发重连")
+                                if ws and not ws.closed:
+                                    try:
+                                        await ws.close()
+                                    except Exception:
+                                        pass
+                                break
 
-                except asyncio.CancelledError:
-                    # 收到取消信号，立即退出循环
-                    logger.info(f"【{self.cookie_id}】心跳循环收到取消信号，准备退出")
-                    raise  # 重新抛出，让任务正常结束
-                except Exception as e:
-                    consecutive_failures += 1
-                    logger.error(f"心跳发送失败 ({consecutive_failures}/{max_failures}): {self._safe_str(e)}")
-
-                    if consecutive_failures >= max_failures:
-                        logger.error(f"【{self.cookie_id}】心跳连续失败{max_failures}次，停止心跳循环")
+                    # 核心优化：每秒检查心跳响应是否超时
+                    if self.last_heartbeat_response > 0 and (current_time - self.last_heartbeat_response) > (self.heartbeat_interval + self.heartbeat_timeout):
+                        logger.warning(f"【{self.cookie_id}】心跳响应超时 ({current_time - self.last_heartbeat_response:.0f}秒无响应)，主动关闭WebSocket触发重连")
+                        if ws and not ws.closed:
+                            try:
+                                await ws.close()
+                            except Exception:
+                                pass
                         break
 
-                    # 失败后短暂等待再重试，使用可中断的sleep
-                    try:
-                        await self._interruptible_sleep(5)
-                    except asyncio.CancelledError:
-                        # 在等待重试时收到取消信号，立即退出
-                        logger.info(f"【{self.cookie_id}】心跳循环在重试等待时收到取消信号，准备退出")
-                        raise
+                    # 每秒轮询一次（而不是等待整个心跳间隔）
+                    await asyncio.sleep(1)
+
+                except asyncio.CancelledError:
+                    logger.info(f"【{self.cookie_id}】心跳循环收到取消信号，准备退出")
+                    raise
         except asyncio.CancelledError:
-            # 确保CancelledError被正确传播
             logger.info(f"【{self.cookie_id}】心跳循环已取消，正在退出...")
             raise
         finally:
@@ -6761,10 +6942,13 @@ class XianyuLive:
         logger.warning(f"websockets库版本: {websockets_version}")
 
         try:
-            # 尝试使用extra_headers参数
+            # 尝试使用extra_headers参数（优化：添加ping/pong检测半开连接）
             return websockets.connect(
                 self.base_url,
-                extra_headers=headers
+                extra_headers=headers,
+                ping_interval=20,
+                ping_timeout=10,
+                close_timeout=5
             )
         except Exception as e:
             # 捕获所有异常类型，不仅仅是TypeError
@@ -6777,7 +6961,10 @@ class XianyuLive:
                 try:
                     return websockets.connect(
                         self.base_url,
-                        additional_headers=headers
+                        additional_headers=headers,
+                        ping_interval=20,
+                        ping_timeout=10,
+                        close_timeout=5
                     )
                 except Exception as e2:
                     error_msg2 = self._safe_str(e2)
@@ -7280,6 +7467,18 @@ class XianyuLive:
                     # 记录发出的消息
                     msg_time = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
                     logger.info(f"[{msg_time}] 【{reply_source}发出】用户: {send_user_name} (ID: {send_user_id}), 商品({item_id}): {reply}")
+
+                    # 保存助手回复到 ai_conversations 表
+                    try:
+                        from db_manager import db_manager
+                        db_manager.save_conversation_record(
+                            chat_id=chat_id, cookie_id=self.cookie_id,
+                            user_id=send_user_id, item_id=item_id,
+                            role='assistant', content=reply,
+                            intent=reply_source
+                        )
+                    except Exception as save_e:
+                        logger.warning(f"保存助手回复记录失败: {self._safe_str(save_e)}")
             else:
                 msg_time = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
                 logger.info(f"[{msg_time}] 【{self.cookie_id}】【系统】未找到匹配的回复规则，不回复")
@@ -7533,6 +7732,23 @@ class XianyuLive:
                 send_user_id = message_10.get("senderUserId", "unknown")
                 send_message = message_10.get("reminderContent", "")
 
+                # 提取图片 URL (contentType=2 为图片消息)
+                msg_image_url = None
+                try:
+                    msg_body = message_1.get("6")
+                    if isinstance(msg_body, dict):
+                        msg_detail = msg_body.get("3")
+                        if isinstance(msg_detail, dict):
+                            content_json_str = msg_detail.get("5", "")
+                            if content_json_str:
+                                content_data = json.loads(content_json_str)
+                                if isinstance(content_data, dict) and content_data.get("contentType") == 2:
+                                    pics = content_data.get("image", {}).get("pics", [])
+                                    if pics and isinstance(pics, list) and len(pics) > 0:
+                                        msg_image_url = pics[0].get("url")
+                except Exception:
+                    pass
+
                 chat_id_raw = message_1.get("2", "")
                 chat_id = chat_id_raw.split('@')[0] if '@' in str(chat_id_raw) else str(chat_id_raw)
 
@@ -7549,12 +7765,38 @@ class XianyuLive:
             if send_user_id == self.myid:
                 logger.info(f"[{msg_time}] 【手动发出】 商品({item_id}): {send_message}")
 
+                # 保存手动发出的消息到 ai_conversations 表 (role='assistant')
+                try:
+                    from db_manager import db_manager
+                    # 尝试从消息中获取对方的 user_id
+                    buyer_id = user_id if user_id and user_id != "unknown_user" else chat_id
+                    db_manager.save_conversation_record(
+                        chat_id=chat_id, cookie_id=self.cookie_id,
+                        user_id=buyer_id, item_id=item_id,
+                        role='assistant', content=send_message,
+                        intent='手动', image_url=msg_image_url
+                    )
+                except Exception as save_e:
+                    logger.warning(f"保存手动发出消息记录失败: {self._safe_str(save_e)}")
+
                 # 暂停该chat_id的自动回复10分钟
                 pause_manager.pause_chat(chat_id, self.cookie_id)
 
                 return
             else:
                 logger.info(f"[{msg_time}] 【收到】用户: {send_user_name} (ID: {send_user_id}), 商品({item_id}): {send_message}")
+
+                # 保存用户消息到 ai_conversations 表
+                try:
+                    from db_manager import db_manager
+                    db_manager.save_conversation_record(
+                        chat_id=chat_id, cookie_id=self.cookie_id,
+                        user_id=send_user_id, item_id=item_id,
+                        role='user', content=send_message,
+                        image_url=msg_image_url
+                    )
+                except Exception as save_e:
+                    logger.warning(f"保存用户消息记录失败: {self._safe_str(save_e)}")
 
                 # 🔔 立即发送消息通知（独立于自动回复功能）
                 # 检查是否为群组消息，如果是群组消息则跳过通知
@@ -7647,8 +7889,34 @@ class XianyuLive:
             elif send_message == '已发货':
                 logger.info(f'[{msg_time}] 【{self.cookie_id}】发货确认消息不处理')
                 return
+            # 【重要】检查是否为待确认发货的确认回复
+            try:
+                from db_manager import db_manager as _db_mgr
+                pending = _db_mgr.get_pending_delivery_by_chat(chat_id, self.cookie_id)
+                if pending and pending.get('status') == 'pending':
+                    confirm_keywords = pending.get('confirm_keywords', '确认')
+                    # 支持多个关键词（逗号或竖线分隔）
+                    keywords_list = [kw.strip() for kw in confirm_keywords.replace('|', ',').split(',') if kw.strip()]
+                    msg_stripped = send_message.strip()
+                    if any(kw in msg_stripped for kw in keywords_list):
+                        # 买家确认了！执行实际发货
+                        logger.info(f'[{msg_time}] 【{self.cookie_id}】📦 买家回复确认「{msg_stripped}」，开始执行发货')
+                        # 标记为已确认
+                        _db_mgr.confirm_pending_delivery(pending['id'])
+                        # 执行发货
+                        pending_item_id = pending.get('item_id', '')
+                        pending_order_id = pending.get('order_id', '')
+                        pending_send_user_id = pending.get('send_user_id', '')
+                        await self._handle_confirmed_delivery(
+                            websocket, chat_id, pending_item_id, pending_order_id,
+                            pending_send_user_id, send_user_name, msg_time
+                        )
+                        return
+            except Exception as confirm_reply_e:
+                logger.warning(f'[{msg_time}] 【{self.cookie_id}】检查确认回复失败: {self._safe_str(confirm_reply_e)}')
+
             # 【重要】检查是否为自动发货触发消息 - 即使在人工接入暂停期间也要处理
-            elif self._is_auto_delivery_trigger(send_message):
+            if self._is_auto_delivery_trigger(send_message):
                 logger.info(f'[{msg_time}] 【{self.cookie_id}】检测到自动发货触发消息，即使在暂停期间也继续处理: {send_message}')
                 # 使用统一的自动发货处理方法
                 await self._handle_auto_delivery(websocket, message, send_user_name, send_user_id,
@@ -7839,9 +8107,32 @@ class XianyuLive:
                                 try:
                                     message_data = json.loads(message)
 
+                                    # 检查是否需要重启连接（Token刷新后触发）
+                                    if self.connection_restart_flag:
+                                        logger.info(f"【{self.cookie_id}】检测到连接重启标志，准备重新建立连接...")
+                                        break
+
                                     # 处理心跳响应
                                     if await self.handle_heartbeat_response(message_data):
                                         continue
+
+                                    # 优化：在主循环级别发送通用ACK（参考XianyuAutoAgent）
+                                    # 确保所有消息都得到ACK，即使后续处理报错
+                                    if "headers" in message_data and "mid" in message_data.get("headers", {}):
+                                        try:
+                                            ack = {
+                                                "code": 200,
+                                                "headers": {
+                                                    "mid": message_data["headers"]["mid"],
+                                                    "sid": message_data["headers"].get("sid", "")
+                                                }
+                                            }
+                                            for key in ["app-key", "ua", "dt"]:
+                                                if key in message_data["headers"]:
+                                                    ack["headers"][key] = message_data["headers"][key]
+                                            await websocket.send(json.dumps(ack))
+                                        except Exception:
+                                            pass  # ACK发送失败不影响消息处理
 
                                     # 处理其他消息
                                     # 使用追踪的异步任务处理消息，防止阻塞后续消息接收
@@ -7955,15 +8246,22 @@ class XianyuLive:
                         logger.info(f"【{self.cookie_id}】重启请求已触发，主程序即将退出，新实例将自动启动")
                         return  # 退出当前连接循环，等待被取消
 
-                    # 计算重试延迟
+                    # 计算重试延迟（如果是Token刷新触发的重连，跳过延迟）
+                    if self.connection_restart_flag:
+                        logger.info(f"【{self.cookie_id}】Token刷新触发的重连，跳过等待延迟，立即重连...")
+                        self.connection_restart_flag = False
+                        continue
                     retry_delay = self._calculate_retry_delay(error_msg)
                     logger.warning(f"【{self.cookie_id}】将在 {retry_delay} 秒后重试连接...")
 
                     try:
-                        # 清空当前token，确保重新连接时会重新获取
+                        # 清空当前token，确保重新连接时会重新获取（但保留手动设置的token）
                         if self.current_token:
-                            logger.warning(f"【{self.cookie_id}】清空当前token，重新连接时将重新获取")
-                            self.current_token = None
+                            if self.manual_token:
+                                logger.info(f"【{self.cookie_id}】保留手动设置的Token，重连时将复用")
+                            else:
+                                logger.warning(f"【{self.cookie_id}】清空当前token，重新连接时将重新获取")
+                                self.current_token = None
 
                         # 直接重置任务引用，不等待取消（快速重连方案）
                         # 这样可以避免等待任务取消导致的阻塞问题

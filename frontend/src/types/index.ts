@@ -109,14 +109,14 @@ export interface Order {
   updated_at?: string
 }
 
-export type OrderStatus = 
-  | 'processing' 
+export type OrderStatus =
+  | 'processing'
   | 'pending_ship'
-  | 'processed' 
-  | 'shipped' 
-  | 'completed' 
+  | 'processed'
+  | 'shipped'
+  | 'completed'
   | 'refunding'
-  | 'cancelled' 
+  | 'cancelled'
   | 'unknown'
 
 // 卡券相关类型
@@ -147,8 +147,21 @@ export interface DeliveryRule {
   is_multi_spec?: boolean
   spec_name?: string
   spec_value?: string
+  item_id?: string
+  item_title?: string
+  require_confirm?: boolean
+  confirm_message?: string
+  confirm_keywords?: string
   created_at?: string
   updated_at?: string
+}
+
+// 可选商品（用于发货规则绑定）
+export interface DeliveryItem {
+  item_id: string
+  item_title: string
+  item_price?: string
+  cookie_id: string
 }
 
 // 通知渠道相关类型

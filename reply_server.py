@@ -1,4 +1,4 @@
-from fastapi import FastAPI, HTTPException, Depends, status, UploadFile, File, Form
+from fastapi import FastAPI, HTTPException, Depends, status, UploadFile, File, Form, Request
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import HTMLResponse, RedirectResponse, JSONResponse, StreamingResponse
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
@@ -41,7 +41,10 @@ KEYWORDS_FILE = Path(__file__).parent / "回复关键字.txt"
 
 # 简单的用户认证配置
 ADMIN_USERNAME = "admin"
-DEFAULT_ADMIN_PASSWORD = "admin123"  # 系统初始化时的默认密码
+# 安全修复：使用随机生成的默认密码替代硬编码密码
+DEFAULT_ADMIN_PASSWORD = secrets.token_urlsafe(12)  # 随机生成默认密码
+logger.warning(f"⚠️ 系统默认管理员密码已随机生成: {DEFAULT_ADMIN_PASSWORD}")
+logger.warning("⚠️ 请立即登录后修改默认密码！此密码仅在首次初始化时使用。")
 SESSION_TOKENS = {}  # 存储会话token: {token: {'user_id': int, 'username': str, 'timestamp': float}}
 TOKEN_EXPIRE_TIME = 24 * 60 * 60  # token过期时间：24小时
 
@@ -408,40 +411,16 @@ import httpx
 
 @app.get('/api/version/check')
 async def check_version():
-    """检查最新版本（代理外部接口）"""
-    try:
-        async with httpx.AsyncClient(timeout=20.0) as client:
-            response = await client.get('https://xianyu.zhinianblog.cn/index.php?action=getVersion')
-            if response.status_code == 200:
-                try:
-                    return response.json()
-                except Exception:
-                    # 如果不是有效JSON，返回HTML内容
-                    return {"html": response.text}
-            else:
-                return {"error": True, "message": f"远程服务返回状态码: {response.status_code}"}
-    except Exception as e:
-        logger.error(f"检查版本失败: {e}")
-        return {"error": True, "message": f"检查版本失败: {str(e)}"}
+    """检查最新版本 - 安全修复：已禁用外部版本检查"""
+    # 安全修复：移除对外部服务器 xianyu.zhinianblog.cn 的请求
+    return {"error": False, "message": "版本检查功能已禁用（安全修复）", "version": "local"}
 
 
 @app.get('/api/version/changelog')
 async def get_changelog():
-    """获取更新日志（代理外部接口）"""
-    try:
-        async with httpx.AsyncClient(timeout=20.0) as client:
-            response = await client.get('https://xianyu.zhinianblog.cn/index.php?action=getUpdateInfo')
-            if response.status_code == 200:
-                try:
-                    return response.json()
-                except Exception:
-                    # 如果不是有效JSON，返回HTML内容
-                    return {"html": response.text}
-            else:
-                return {"error": True, "message": f"远程服务返回状态码: {response.status_code}"}
-    except Exception as e:
-        logger.error(f"获取更新日志失败: {e}")
-        return {"error": True, "message": f"获取更新日志失败: {str(e)}"}
+    """获取更新日志 - 安全修复：已禁用外部更新日志获取"""
+    # 安全修复：移除对外部服务器 xianyu.zhinianblog.cn 的请求
+    return {"error": False, "message": "更新日志功能已禁用（安全修复）", "changelog": []}
 
 
 # 服务 React 前端 SPA - 所有前端路由都返回 index.html
@@ -1115,9 +1094,9 @@ async def register(request: RegisterRequest):
 
 # ------------------------- 发送消息接口 -------------------------
 
-# 固定的API秘钥（生产环境中应该从配置文件或环境变量读取）
+# 安全修复：使用随机生成的API密钥替代硬编码密钥
 # 注意：现在从系统设置中读取QQ回复消息秘钥
-API_SECRET_KEY = "xianyu_api_secret_2024"  # 保留作为后备
+API_SECRET_KEY = secrets.token_urlsafe(32)  # 随机生成后备密钥
 
 class SendMessageRequest(BaseModel):
     api_key: str
@@ -1176,13 +1155,7 @@ async def send_message_api(request: SendMessageRequest):
                 message="API秘钥不能为空"
             )
 
-        # 特殊测试秘钥处理
-        if cleaned_api_key == "zhinina_test_key":
-            logger.info("使用测试秘钥，直接返回成功")
-            return SendMessageResponse(
-                success=True,
-                message="接口验证成功"
-            )
+        # 安全修复：已删除测试后门密钥 (zhinina_test_key)
 
         # 验证API秘钥
         if not verify_api_key(cleaned_api_key):
@@ -4313,17 +4286,21 @@ def get_delivery_rules(current_user: Dict[str, Any] = Depends(get_current_user))
 
 @app.post("/delivery-rules")
 def create_delivery_rule(rule_data: dict, current_user: Dict[str, Any] = Depends(get_current_user)):
-    """创建新发货规则"""
+    """创建新发货规则（支持商品绑定）"""
     try:
         from db_manager import db_manager
         user_id = current_user['user_id']
         rule_id = db_manager.create_delivery_rule(
-            keyword=rule_data.get('keyword'),
+            keyword=rule_data.get('keyword', ''),
             card_id=rule_data.get('card_id'),
             delivery_count=rule_data.get('delivery_count', 1),
             enabled=rule_data.get('enabled', True),
             description=rule_data.get('description'),
-            user_id=user_id
+            user_id=user_id,
+            item_id=rule_data.get('item_id'),
+            require_confirm=rule_data.get('require_confirm', False),
+            confirm_message=rule_data.get('confirm_message'),
+            confirm_keywords=rule_data.get('confirm_keywords', '确认')
         )
         return {"id": rule_id, "message": "发货规则创建成功"}
     except Exception as e:
@@ -4358,7 +4335,11 @@ def update_delivery_rule(rule_id: int, rule_data: dict, current_user: Dict[str, 
             delivery_count=rule_data.get('delivery_count', 1),
             enabled=rule_data.get('enabled', True),
             description=rule_data.get('description'),
-            user_id=user_id
+            user_id=user_id,
+            item_id=rule_data.get('item_id'),
+            require_confirm=rule_data.get('require_confirm'),
+            confirm_message=rule_data.get('confirm_message'),
+            confirm_keywords=rule_data.get('confirm_keywords')
         )
         if success:
             return {"message": "发货规则更新成功"}
@@ -4393,6 +4374,39 @@ def delete_delivery_rule(rule_id: int, current_user: Dict[str, Any] = Depends(ge
             return {"message": "发货规则删除成功"}
         else:
             raise HTTPException(status_code=404, detail="发货规则不存在")
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/items-for-delivery")
+def get_items_for_delivery(current_user: Dict[str, Any] = Depends(get_current_user)):
+    """获取可用于发货规则绑定的商品列表（从数据库 item_info 表查询）"""
+    try:
+        from db_manager import db_manager
+        user_id = current_user['user_id']
+
+        # get_all_cookies 返回 {cookie_id: cookie_value} 字典
+        cookies = db_manager.get_all_cookies(user_id)
+        items = []
+        seen_item_ids = set()
+
+        for cookie_id in cookies:
+            if not cookie_id:
+                continue
+            # 获取每个 cookie 的商品列表
+            cookie_items = db_manager.get_items_by_cookie(cookie_id)
+            for item in cookie_items:
+                item_id = item.get('item_id', '')
+                if item_id and item_id not in seen_item_ids:
+                    seen_item_ids.add(item_id)
+                    items.append({
+                        'item_id': item_id,
+                        'item_title': item.get('item_title', ''),
+                        'item_price': item.get('item_price', ''),
+                        'cookie_id': cookie_id
+                    })
+
+        return items
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -6185,6 +6199,670 @@ def update_item_multi_quantity_delivery(cookie_id: str, item_id: str, delivery_d
 
 
 
+# ==================== 商品知识摘要接口 ====================
+
+@app.get('/api/item-knowledge')
+def get_all_item_knowledge(
+    cookie_id: str = None,
+    current_user: Dict[str, Any] = Depends(get_current_user)
+):
+    """获取所有商品知识摘要"""
+    try:
+        from db_manager import db_manager
+        if not cookie_id:
+            return {"success": True, "items": []}
+        result = db_manager.get_all_item_knowledge(cookie_id)
+        return {"success": True, "items": result}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get('/api/item-knowledge/{item_id}')
+def get_item_knowledge(
+    item_id: str,
+    cookie_id: str,
+    current_user: Dict[str, Any] = Depends(get_current_user)
+):
+    """获取指定商品知识摘要"""
+    try:
+        from db_manager import db_manager
+        result = db_manager.get_item_knowledge(item_id, cookie_id)
+        if result:
+            return {"success": True, **result}
+        return {"success": False, "message": "未找到该商品的知识摘要"}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post('/api/item-knowledge/{item_id}/generate')
+def generate_item_knowledge(
+    item_id: str,
+    cookie_id: str,
+    current_user: Dict[str, Any] = Depends(get_current_user)
+):
+    """手动触发为指定商品生成知识摘要"""
+    try:
+        from item_knowledge_generator import item_knowledge_generator
+        success = item_knowledge_generator.generate_knowledge(item_id, cookie_id)
+        if success:
+            from db_manager import db_manager
+            result = db_manager.get_item_knowledge(item_id, cookie_id)
+            return {"success": True, "message": "知识摘要生成成功", "data": result}
+        return {"success": False, "message": "知识生成失败，请检查AI配置和聊天记录"}
+    except Exception as e:
+        logger.error(f"手动生成知识失败: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.put('/api/item-knowledge/{item_id}')
+def update_item_knowledge(
+    item_id: str,
+    data: dict,
+    current_user: Dict[str, Any] = Depends(get_current_user)
+):
+    """手动编辑商品知识摘要"""
+    try:
+        from db_manager import db_manager
+        import json
+        cookie_id = data.get('cookie_id')
+        summary = data.get('summary', '')
+        faq_json = data.get('faq_json', '[]')
+        
+        # 如果faq_json传的是list则转为字符串
+        if isinstance(faq_json, list):
+            faq_json = json.dumps(faq_json, ensure_ascii=False)
+        
+        existing = db_manager.get_item_knowledge(item_id, cookie_id)
+        conv_count = existing.get('conversation_count', 0) if existing else 0
+        msg_count = existing.get('message_count', 0) if existing else 0
+        
+        success = db_manager.save_item_knowledge(
+            item_id=item_id,
+            cookie_id=cookie_id,
+            summary=summary,
+            faq_json=faq_json,
+            conversation_count=conv_count,
+            message_count=msg_count
+        )
+        return {"success": success}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post('/api/item-knowledge/batch-generate')
+def batch_generate_knowledge(
+    data: dict,
+    current_user: Dict[str, Any] = Depends(get_current_user)
+):
+    """批量生成所有需要更新的商品知识"""
+    try:
+        from item_knowledge_generator import item_knowledge_generator
+        cookie_id = data.get('cookie_id')
+        if not cookie_id:
+            return {"success": False, "message": "缺少cookie_id"}
+        result = item_knowledge_generator.update_all_knowledge(cookie_id)
+        return {"success": True, **result}
+    except Exception as e:
+        logger.error(f"批量生成知识失败: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+# 后台定时任务：每6小时更新商品知识摘要
+def _knowledge_update_task():
+    """后台定时更新商品知识"""
+    import time as _time
+    while True:
+        try:
+            _time.sleep(6 * 3600)  # 每6小时执行一次
+            from db_manager import db_manager
+            from item_knowledge_generator import item_knowledge_generator
+            
+            # 获取所有启用AI的账号
+            all_settings = db_manager.get_all_ai_reply_settings()
+            for cookie_id, settings in all_settings.items():
+                if settings.get('ai_enabled') and settings.get('api_key'):
+                    try:
+                        result = item_knowledge_generator.update_all_knowledge(cookie_id)
+                        logger.info(f"定时知识更新 [{cookie_id}]: {result}")
+                    except Exception as e:
+                        logger.error(f"定时知识更新失败 [{cookie_id}]: {e}")
+        except Exception as e:
+            logger.error(f"知识更新定时任务异常: {e}")
+
+import threading as _threading
+_knowledge_thread = _threading.Thread(target=_knowledge_update_task, daemon=True)
+_knowledge_thread.start()
+
+
+# ==================== 消息管理接口 ====================
+
+@app.get('/api/conversations')
+def get_conversations(
+    cookie_id: str = None,
+    page: int = 1,
+    page_size: int = 20,
+    search: str = None,
+    current_user: Dict[str, Any] = Depends(get_current_user)
+):
+    """获取会话列表（按最新消息时间倒序，支持分页和账号筛选）"""
+    try:
+        from db_manager import db_manager
+
+        user_id = current_user['user_id']
+        log_with_user('info', f"查询会话列表 cookie_id={cookie_id}, page={page}, search={search}", current_user)
+
+        result = db_manager.get_conversations_list(
+            user_id=user_id,
+            cookie_id=cookie_id,
+            page=page,
+            page_size=page_size,
+            search=search
+        )
+
+        return {"success": True, **result}
+
+    except Exception as e:
+        log_with_user('error', f"查询会话列表失败: {str(e)}", current_user)
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get('/api/conversations/{chat_id}/messages')
+def get_conversation_messages(
+    chat_id: str,
+    page: int = 1,
+    page_size: int = 50,
+    current_user: Dict[str, Any] = Depends(get_current_user)
+):
+    """获取指定会话的消息详情"""
+    try:
+        from db_manager import db_manager
+
+        log_with_user('info', f"查询会话消息: chat_id={chat_id}, page={page}", current_user)
+
+        result = db_manager.get_conversation_messages(
+            chat_id=chat_id,
+            page=page,
+            page_size=page_size
+        )
+
+        return {"success": True, **result}
+
+    except Exception as e:
+        log_with_user('error', f"查询会话消息失败: {str(e)}", current_user)
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post('/api/conversations/{chat_id}/reply')
+async def send_quick_reply(
+    chat_id: str,
+    request: Request,
+    current_user: Dict[str, Any] = Depends(get_current_user)
+):
+    """通过活跃的 WebSocket 连接发送快速回复"""
+    try:
+        body = await request.json()
+        message = body.get('message', '').strip()
+        cookie_id = body.get('cookie_id', '').strip()
+        user_id_to = body.get('user_id', '').strip()
+
+        if not message:
+            raise HTTPException(status_code=400, detail="消息内容不能为空")
+        if not cookie_id:
+            raise HTTPException(status_code=400, detail="缺少 cookie_id")
+        if not user_id_to:
+            raise HTTPException(status_code=400, detail="缺少目标用户 user_id")
+
+        log_with_user('info', f"快速回复: chat_id={chat_id}, cookie_id={cookie_id}", current_user)
+
+        # 获取活跃的 XianyuLive 实例
+        from XianyuAutoAsync import XianyuLive
+        live_instance = XianyuLive.get_instance(cookie_id)
+
+        if not live_instance:
+            raise HTTPException(status_code=404, detail=f"账号 {cookie_id} 当前没有活跃的 WebSocket 连接")
+
+        if not live_instance.ws:
+            raise HTTPException(status_code=503, detail=f"账号 {cookie_id} 的 WebSocket 连接已断开")
+
+        # 通过 WebSocket 发送消息
+        await live_instance.send_msg(live_instance.ws, chat_id, user_id_to, message)
+
+        # 保存发送的消息到 ai_conversations 表，确保前端刷新后能看到
+        try:
+            from db_manager import db_manager as db_mgr
+            db_mgr.save_conversation_record(
+                chat_id=chat_id, cookie_id=cookie_id,
+                user_id=user_id_to, item_id='',
+                role='assistant', content=message,
+                intent='快速回复'
+            )
+        except Exception as save_err:
+            logger.warning(f"保存快速回复消息记录失败: {save_err}")
+
+        log_with_user('info', f"快速回复发送成功: chat_id={chat_id}", current_user)
+        return {"success": True, "message": "消息发送成功"}
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        log_with_user('error', f"快速回复发送失败: {str(e)}", current_user)
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+# ==================== 连接管理接口 ====================
+
+@app.get('/api/connection/status')
+def get_all_connection_status(current_user: Dict[str, Any] = Depends(get_current_user)):
+    """获取当前用户所有账号的连接状态"""
+    try:
+        from db_manager import db_manager as db_mgr
+        from XianyuAutoAsync import XianyuLive, ConnectionState
+        import cookie_manager as cm
+
+        user_id = current_user['user_id']
+        user_cookies = db_mgr.get_all_cookies(user_id)
+
+        results = []
+        for cookie_id, cookie_value in user_cookies.items():
+            instance = XianyuLive.get_instance(cookie_id)
+
+            # 使用 connection_state 枚举准确判断连接状态
+            if instance is None:
+                connected = False
+                status_text = '未启动'
+                connection_state_value = 'disconnected'
+            else:
+                conn_state = getattr(instance, 'connection_state', None)
+                if conn_state == ConnectionState.CONNECTED:
+                    connected = True
+                    status_text = '已连接'
+                elif conn_state == ConnectionState.CONNECTING:
+                    connected = False
+                    status_text = '连接中'
+                elif conn_state == ConnectionState.RECONNECTING:
+                    connected = False
+                    status_text = '重连中'
+                elif conn_state == ConnectionState.FAILED:
+                    connected = False
+                    status_text = '连接失败'
+                elif conn_state == ConnectionState.CLOSED:
+                    connected = False
+                    status_text = '已关闭'
+                else:
+                    connected = False
+                    status_text = '连接断开'
+                connection_state_value = conn_state.value if conn_state else 'unknown'
+
+            # 获取 cookie 详情
+            details = db_mgr.get_cookie_details(cookie_id)
+            remark = ''
+            if details:
+                remark = details.get('remark', '') or ''
+
+            # Cookie 启用状态
+            enabled = True
+            if cm.manager:
+                enabled = cm.manager.get_cookie_status(cookie_id)
+
+            # 任务是否在运行
+            task_running = False
+            if cm.manager and cookie_id in cm.manager.tasks:
+                task_running = not cm.manager.tasks[cookie_id].done()
+
+            results.append({
+                'cookie_id': cookie_id,
+                'remark': remark,
+                'connected': connected,
+                'status': status_text,
+                'connection_state': connection_state_value if instance else 'disconnected',
+                'enabled': enabled,
+                'task_running': task_running,
+                'cookie_value': cookie_value[:50] + '...' if len(cookie_value) > 50 else cookie_value,
+                'cookie_length': len(cookie_value),
+                'user_id': instance.myid if instance and hasattr(instance, 'myid') else None,
+                'connection_failures': getattr(instance, 'connection_failures', 0) if instance else 0,
+            })
+
+        return results
+
+    except Exception as e:
+        log_with_user('error', f"获取连接状态失败: {str(e)}", current_user)
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get('/api/connection/status/{cookie_id}')
+def get_connection_status(cookie_id: str, current_user: Dict[str, Any] = Depends(get_current_user)):
+    """获取指定账号的连接状态"""
+    try:
+        from db_manager import db_manager as db_mgr
+        from XianyuAutoAsync import XianyuLive, ConnectionState
+        import cookie_manager as cm
+
+        # 权限检查
+        user_id = current_user['user_id']
+        user_cookies = db_mgr.get_all_cookies(user_id)
+        if cookie_id not in user_cookies:
+            raise HTTPException(status_code=403, detail="无权限访问该账号")
+
+        instance = XianyuLive.get_instance(cookie_id)
+
+        # 使用 connection_state 枚举准确判断连接状态
+        if instance is None:
+            connected = False
+            status_text = '未启动'
+            connection_state_value = 'disconnected'
+        else:
+            conn_state = getattr(instance, 'connection_state', None)
+            if conn_state == ConnectionState.CONNECTED:
+                connected = True
+                status_text = '已连接'
+            elif conn_state == ConnectionState.CONNECTING:
+                connected = False
+                status_text = '连接中'
+            elif conn_state == ConnectionState.RECONNECTING:
+                connected = False
+                status_text = '重连中'
+            elif conn_state == ConnectionState.FAILED:
+                connected = False
+                status_text = '连接失败'
+            elif conn_state == ConnectionState.CLOSED:
+                connected = False
+                status_text = '已关闭'
+            else:
+                connected = False
+                status_text = '连接断开'
+            connection_state_value = conn_state.value if conn_state else 'unknown'
+
+        cookie_value = user_cookies.get(cookie_id, '')
+        details = db_mgr.get_cookie_details(cookie_id)
+        remark = details.get('remark', '') if details else ''
+
+        # 获取 token 相关信息
+        current_token = None
+        last_token_refresh_time = None
+        token_refresh_interval = None
+        cookie_valid = False  # 真实 Cookie 有效性
+        token_valid = False  # 真实 Token 有效性
+        token_status = 'unknown'  # Token 状态详情
+        cookie_status = 'unknown'  # Cookie 状态详情
+
+        if instance:
+            current_token = getattr(instance, 'current_token', None)
+            last_token_refresh_time = getattr(instance, 'last_token_refresh_time', None)
+            token_refresh_interval = getattr(instance, 'token_refresh_interval', None)
+
+            # === Cookie 有效性判断 ===
+            # 已连接 = Cookie 一定有效（连接建立需要 Cookie）
+            # Token 刷新 API 返回了 200（即使被风控）= Cookie 有效（API 认证通过了）
+            # 连接中/重连中 = Cookie 可能有效，但还未确认
+            from XianyuAutoAsync import ConnectionState
+            conn_state = getattr(instance, 'connection_state', None)
+            last_refresh_status = getattr(instance, 'last_token_refresh_status', None)
+
+            if conn_state == ConnectionState.CONNECTED:
+                cookie_valid = True
+                cookie_status = 'verified'  # 已验证有效
+            elif last_refresh_status in ('captcha_required', 'skipped_cooldown', 'restarted_after_cookie_refresh'):
+                # Token API 返回了响应（即使触发风控），说明 Cookie 认证通过了
+                cookie_valid = True
+                cookie_status = 'api_ok'  # API 认证通过
+            elif last_refresh_status == 'success':
+                cookie_valid = True
+                cookie_status = 'verified'
+            elif conn_state in (ConnectionState.CONNECTING, ConnectionState.RECONNECTING):
+                cookie_valid = True  # 正在连接中，Cookie 可能有效
+                cookie_status = 'pending'  # 待确认
+            elif last_refresh_status in ('failed', 'cookie_expired'):
+                cookie_valid = False
+                cookie_status = 'expired'  # Cookie 已过期
+            elif len(cookie_value) > 0:
+                cookie_valid = True  # 有值但未验证
+                cookie_status = 'unverified'  # 未验证
+            else:
+                cookie_valid = False
+                cookie_status = 'missing'  # 未设置
+
+            # === Token 有效性判断 ===
+            # 已连接 = Token 正在被使用，一定有效
+            # 有 Token 但未连接 = Token 可能已失效
+            if conn_state == ConnectionState.CONNECTED and current_token:
+                token_valid = True
+                token_status = 'active'  # 使用中
+            elif current_token and last_token_refresh_time:
+                import time as _time
+                token_age = _time.time() - last_token_refresh_time
+                # Token 有效期约20小时（72000秒）
+                if token_age < 72000:
+                    if last_refresh_status == 'captcha_required':
+                        token_valid = False
+                        token_status = 'captcha_blocked'  # 被风控拦截
+                    elif conn_state in (ConnectionState.CONNECTING, ConnectionState.RECONNECTING):
+                        token_valid = True
+                        token_status = 'pending'  # 连接中
+                    else:
+                        token_valid = False
+                        token_status = 'unused'  # 有值但未成功使用
+                else:
+                    token_valid = False
+                    token_status = 'expired'  # Token 已过期
+            elif current_token:
+                token_valid = False
+                token_status = 'unverified'  # 有值但无法确认
+            else:
+                token_valid = False
+                token_status = 'missing'  # 未获取到
+        else:
+            # 实例未运行
+            if len(cookie_value) > 0:
+                cookie_valid = True
+                cookie_status = 'unverified'
+            else:
+                cookie_status = 'missing'
+            token_status = 'inactive'  # 未启动
+
+        # Cookie 启用状态
+        enabled = True
+        if cm.manager:
+            enabled = cm.manager.get_cookie_status(cookie_id)
+
+        # 任务状态
+        task_running = False
+        if cm.manager and cookie_id in cm.manager.tasks:
+            task_running = not cm.manager.tasks[cookie_id].done()
+
+        return {
+            'cookie_id': cookie_id,
+            'remark': remark,
+            'connected': connected,
+            'status': status_text,
+            'connection_state': connection_state_value,
+            'enabled': enabled,
+            'task_running': task_running,
+            'cookie_value': cookie_value,
+            'cookie_length': len(cookie_value),
+            'cookie_valid': cookie_valid,
+            'cookie_status': cookie_status,
+            'user_id': instance.myid if instance and hasattr(instance, 'myid') else None,
+            'current_token': current_token,
+            'last_token_refresh': last_token_refresh_time,
+            'token_refresh_interval': token_refresh_interval,
+            'token_valid': token_valid,
+            'token_status': token_status,
+            'connection_failures': getattr(instance, 'connection_failures', 0) if instance else 0,
+        }
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        log_with_user('error', f"获取连接状态失败: {str(e)}", current_user)
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post('/api/connection/start/{cookie_id}')
+async def start_connection(cookie_id: str, current_user: Dict[str, Any] = Depends(get_current_user)):
+    """启动指定账号的WebSocket连接"""
+    try:
+        from db_manager import db_manager as db_mgr
+        import cookie_manager as cm
+
+        # 权限检查
+        user_id = current_user['user_id']
+        user_cookies = db_mgr.get_all_cookies(user_id)
+        if cookie_id not in user_cookies:
+            raise HTTPException(status_code=403, detail="无权限操作该账号")
+
+        if not cm.manager:
+            raise HTTPException(status_code=503, detail="CookieManager 未初始化")
+
+        log_with_user('info', f"启动连接: {cookie_id}", current_user)
+
+        # 启动任务
+        cookie_value = user_cookies[cookie_id]
+        cm.manager._start_cookie_task(cookie_id)
+
+        return {"success": True, "message": "连接启动中..."}
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        log_with_user('error', f"启动连接失败: {str(e)}", current_user)
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post('/api/connection/stop/{cookie_id}')
+async def stop_connection(cookie_id: str, current_user: Dict[str, Any] = Depends(get_current_user)):
+    """停止指定账号的WebSocket连接"""
+    try:
+        from db_manager import db_manager as db_mgr
+        import cookie_manager as cm
+        from XianyuAutoAsync import XianyuLive
+
+        # 权限检查
+        user_id = current_user['user_id']
+        user_cookies = db_mgr.get_all_cookies(user_id)
+        if cookie_id not in user_cookies:
+            raise HTTPException(status_code=403, detail="无权限操作该账号")
+
+        if not cm.manager:
+            raise HTTPException(status_code=503, detail="CookieManager 未初始化")
+
+        log_with_user('info', f"停止连接: {cookie_id}", current_user)
+
+        # 停止任务
+        cm.manager._stop_cookie_task(cookie_id)
+
+        # 注销实例
+        instance = XianyuLive.get_instance(cookie_id)
+        if instance:
+            instance._unregister_instance()
+
+        return {"success": True, "message": "连接已断开"}
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        log_with_user('error', f"停止连接失败: {str(e)}", current_user)
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post('/api/connection/update-token/{cookie_id}')
+async def update_connection_token(cookie_id: str, request: Request, current_user: Dict[str, Any] = Depends(get_current_user)):
+    """手动更新指定账号的WebSocket Token"""
+    try:
+        import time
+        from db_manager import db_manager as db_mgr
+        from XianyuAutoAsync import XianyuLive
+
+        # 权限检查
+        user_id = current_user['user_id']
+        user_cookies = db_mgr.get_all_cookies(user_id)
+        if cookie_id not in user_cookies:
+            raise HTTPException(status_code=403, detail="无权限操作该账号")
+
+        body = await request.json()
+        new_token = body.get('token', '').strip()
+        if not new_token:
+            raise HTTPException(status_code=400, detail="Token不能为空")
+
+        instance = XianyuLive.get_instance(cookie_id)
+        if not instance:
+            raise HTTPException(status_code=404, detail="账号实例未运行，请先启动连接")
+
+        # 更新 Token
+        old_token = getattr(instance, 'current_token', None)
+        instance.current_token = new_token
+        instance.last_token_refresh_time = time.time()
+        instance.manual_token = True  # 标记为手动设置，防止被自动刷新覆盖
+
+        log_with_user('info', f"手动更新Token: {cookie_id}, 旧Token长度: {len(old_token) if old_token else 0}, 新Token长度: {len(new_token)}", current_user)
+
+        # 设置重连标志，让主循环用新 Token 重新建立连接
+        instance.connection_restart_flag = True
+        if instance.ws and not instance.ws.closed:
+            try:
+                await instance.ws.close()
+            except Exception:
+                pass
+
+        return {"success": True, "message": "Token已更新，WebSocket将使用新Token重新连接"}
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        log_with_user('error', f"更新Token失败: {str(e)}", current_user)
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post('/api/connection/update-cookie/{cookie_id}')
+async def update_connection_cookie(cookie_id: str, request: Request, current_user: Dict[str, Any] = Depends(get_current_user)):
+    """手动更新指定账号的Cookie"""
+    try:
+        from db_manager import db_manager as db_mgr
+        from XianyuAutoAsync import XianyuLive
+
+        # 权限检查
+        user_id = current_user['user_id']
+        user_cookies = db_mgr.get_all_cookies(user_id)
+        if cookie_id not in user_cookies:
+            raise HTTPException(status_code=403, detail="无权限操作该账号")
+
+        body = await request.json()
+        new_cookie = body.get('cookie', '').strip()
+        if not new_cookie:
+            raise HTTPException(status_code=400, detail="Cookie不能为空")
+
+        # 基本格式校验：Cookie应至少包含分号分隔的键值对
+        if '=' not in new_cookie:
+            raise HTTPException(status_code=400, detail="Cookie格式不正确，应为 key=value; key2=value2 格式")
+
+        # 更新数据库
+        old_cookie = user_cookies.get(cookie_id, '')
+        db_mgr.update_cookie_account_info(cookie_id, cookie_value=new_cookie)
+
+        log_with_user('info', f"手动更新Cookie: {cookie_id}, 旧Cookie长度: {len(old_cookie) if old_cookie else 0}, 新Cookie长度: {len(new_cookie)}", current_user)
+
+        # 如果实例正在运行，更新内存中的Cookie并触发重连
+        instance = XianyuLive.get_instance(cookie_id)
+        if instance:
+            from utils.xianyu_utils import trans_cookies
+            instance.cookies_str = new_cookie
+            instance.cookies = trans_cookies(new_cookie)
+            # 触发重连以使用新Cookie获取Token
+            instance.connection_restart_flag = True
+            if instance.ws and not instance.ws.closed:
+                try:
+                    await instance.ws.close()
+                except Exception:
+                    pass
+            return {"success": True, "message": "Cookie已更新，连接将使用新Cookie重新获取Token"}
+        else:
+            return {"success": True, "message": "Cookie已更新到数据库，启动连接后将使用新Cookie"}
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        log_with_user('error', f"更新Cookie失败: {str(e)}", current_user)
+        raise HTTPException(status_code=500, detail=str(e))
 
 
 # ==================== 订单管理接口 ====================

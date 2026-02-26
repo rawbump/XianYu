@@ -1,14 +1,14 @@
 import { useState, useEffect } from 'react'
 import type { FormEvent } from 'react'
 import { motion } from 'framer-motion'
-import { Truck, RefreshCw, Plus, Edit2, Trash2, Power, PowerOff, X, Loader2 } from 'lucide-react'
-import { getDeliveryRules, deleteDeliveryRule, updateDeliveryRule, addDeliveryRule } from '@/api/delivery'
+import { Truck, RefreshCw, Plus, Edit2, Trash2, Power, PowerOff, X, Loader2, ShieldCheck } from 'lucide-react'
+import { getDeliveryRules, deleteDeliveryRule, updateDeliveryRule, addDeliveryRule, getItemsForDelivery } from '@/api/delivery'
 import { getCards, type CardData } from '@/api/cards'
 import { useUIStore } from '@/store/uiStore'
 import { useAuthStore } from '@/store/authStore'
 import { PageLoading } from '@/components/common/Loading'
 import { Select } from '@/components/common/Select'
-import type { DeliveryRule } from '@/types'
+import type { DeliveryRule, DeliveryItem } from '@/types'
 
 export function Delivery() {
   const { addToast } = useUIStore()
@@ -16,14 +16,19 @@ export function Delivery() {
   const [loading, setLoading] = useState(true)
   const [rules, setRules] = useState<DeliveryRule[]>([])
   const [cards, setCards] = useState<CardData[]>([])
-  
+  const [items, setItems] = useState<DeliveryItem[]>([])
+
   // 弹窗状态
   const [isModalOpen, setIsModalOpen] = useState(false)
   const [editingRule, setEditingRule] = useState<DeliveryRule | null>(null)
+  const [formItemId, setFormItemId] = useState('')
   const [formKeyword, setFormKeyword] = useState('')
   const [formCardId, setFormCardId] = useState('')
   const [formDescription, setFormDescription] = useState('')
   const [formEnabled, setFormEnabled] = useState(true)
+  const [formRequireConfirm, setFormRequireConfirm] = useState(false)
+  const [formConfirmMessage, setFormConfirmMessage] = useState('')
+  const [formConfirmKeywords, setFormConfirmKeywords] = useState('确认')
   const [saving, setSaving] = useState(false)
 
   const loadRules = async () => {
@@ -53,9 +58,22 @@ export function Delivery() {
     }
   }
 
+  const loadItems = async () => {
+    if (!_hasHydrated || !isAuthenticated || !token) return
+    try {
+      const result = await getItemsForDelivery()
+      if (result.success) {
+        setItems(result.data || [])
+      }
+    } catch {
+      // ignore
+    }
+  }
+
   useEffect(() => {
     if (!_hasHydrated || !isAuthenticated || !token) return
     loadCards()
+    loadItems()
     loadRules()
   }, [_hasHydrated, isAuthenticated, token])
 
@@ -82,19 +100,27 @@ export function Delivery() {
 
   const openAddModal = () => {
     setEditingRule(null)
+    setFormItemId('')
     setFormKeyword('')
     setFormCardId('')
     setFormDescription('')
     setFormEnabled(true)
+    setFormRequireConfirm(false)
+    setFormConfirmMessage('')
+    setFormConfirmKeywords('确认')
     setIsModalOpen(true)
   }
 
   const openEditModal = (rule: DeliveryRule) => {
     setEditingRule(rule)
-    setFormKeyword(rule.keyword)
+    setFormItemId(rule.item_id || '')
+    setFormKeyword(rule.keyword || '')
     setFormCardId(String(rule.card_id))
     setFormDescription(rule.description || '')
     setFormEnabled(rule.enabled)
+    setFormRequireConfirm(rule.require_confirm || false)
+    setFormConfirmMessage(rule.confirm_message || '')
+    setFormConfirmKeywords(rule.confirm_keywords || '确认')
     setIsModalOpen(true)
   }
 
@@ -105,8 +131,9 @@ export function Delivery() {
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault()
-    if (!formKeyword.trim()) {
-      addToast({ type: 'warning', message: '请输入触发关键词' })
+    // 必须绑定商品或输入关键词
+    if (!formItemId && !formKeyword.trim()) {
+      addToast({ type: 'warning', message: '请选择商品或输入触发关键词' })
       return
     }
     if (!formCardId) {
@@ -116,12 +143,17 @@ export function Delivery() {
 
     setSaving(true)
     try {
+      const selectedItem = items.find(i => i.item_id === formItemId)
       const data = {
-        keyword: formKeyword.trim(),
+        item_id: formItemId || undefined,
+        keyword: formItemId ? (selectedItem?.item_title || formKeyword.trim() || '') : formKeyword.trim(),
         card_id: Number(formCardId),
-        delivery_count: 1,  // 固定为1
+        delivery_count: 1,
         description: formDescription || undefined,
         enabled: formEnabled,
+        require_confirm: formRequireConfirm,
+        confirm_message: formRequireConfirm ? (formConfirmMessage || undefined) : undefined,
+        confirm_keywords: formRequireConfirm ? (formConfirmKeywords || '确认') : undefined,
       }
 
       if (editingRule) {
@@ -151,7 +183,7 @@ export function Delivery() {
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
         <div>
           <h1 className="page-title">自动发货</h1>
-          <p className="page-description">配置商品的自动发货规则</p>
+          <p className="page-description">配置商品的自动发货规则（支持商品绑定和关键词两种匹配模式）</p>
         </div>
         <div className="flex gap-3">
           <button onClick={openAddModal} className="btn-ios-primary ">
@@ -184,6 +216,7 @@ export function Delivery() {
           <table className="table-ios">
             <thead>
               <tr>
+                <th>绑定商品</th>
                 <th>触发关键词</th>
                 <th>关联卡券</th>
                 <th>规格</th>
@@ -195,7 +228,7 @@ export function Delivery() {
             <tbody>
               {rules.length === 0 ? (
                 <tr>
-                  <td colSpan={6} className="text-center py-8 text-gray-500">
+                  <td colSpan={7} className="text-center py-8 text-gray-500">
                     <div className="flex flex-col items-center gap-2">
                       <Truck className="w-12 h-12 text-gray-300" />
                       <p>暂无发货规则</p>
@@ -208,7 +241,16 @@ export function Delivery() {
                   const relatedCard = cards.find(c => c.id === rule.card_id)
                   return (
                     <tr key={rule.id}>
-                      <td className="font-medium text-blue-600 dark:text-blue-400">{rule.keyword}</td>
+                      <td>
+                        {rule.item_id ? (
+                          <span className="text-sm text-emerald-600 dark:text-emerald-400 font-medium" title={`商品ID: ${rule.item_id}`}>
+                            {rule.item_title || rule.item_id}
+                          </span>
+                        ) : (
+                          <span className="text-gray-400">-</span>
+                        )}
+                      </td>
+                      <td className="font-medium text-blue-600 dark:text-blue-400">{rule.keyword || '-'}</td>
                       <td className="text-sm">{rule.card_name || `卡券ID: ${rule.card_id}`}</td>
                       <td>
                         {relatedCard?.is_multi_spec ? (
@@ -221,11 +263,19 @@ export function Delivery() {
                       </td>
                       <td className="text-center text-slate-500">{rule.delivery_times || 0}</td>
                       <td>
-                        {rule.enabled ? (
-                          <span className="badge-success">启用</span>
-                        ) : (
-                          <span className="badge-danger">禁用</span>
-                        )}
+                        <div className="flex flex-col gap-1">
+                          {rule.enabled ? (
+                            <span className="badge-success">启用</span>
+                          ) : (
+                            <span className="badge-danger">禁用</span>
+                          )}
+                          {rule.require_confirm && (
+                            <span className="inline-flex items-center gap-1 text-xs text-amber-600 dark:text-amber-400" title={`确认关键词: ${rule.confirm_keywords || '确认'}`}>
+                              <ShieldCheck className="w-3 h-3" />
+                              需确认
+                            </span>
+                          )}
+                        </div>
                       </td>
                       <td>
                         <div className="">
@@ -279,17 +329,57 @@ export function Delivery() {
             </div>
             <form onSubmit={handleSubmit}>
               <div className="modal-body space-y-4">
+                {/* 商品选择 */}
+                <div className="input-group">
+                  <label className="input-label">绑定商品（推荐）</label>
+                  <Select
+                    value={formItemId}
+                    onChange={(val) => {
+                      setFormItemId(val)
+                      // 选择商品时自动填充关键词为商品标题
+                      if (val) {
+                        const item = items.find(i => i.item_id === val)
+                        if (item) {
+                          setFormKeyword(item.item_title)
+                        }
+                      }
+                    }}
+                    options={[
+                      { value: '', label: '不绑定商品（使用关键词匹配）' },
+                      ...items.map((item) => ({
+                        value: item.item_id,
+                        label: item.item_price
+                          ? `${item.item_title} (¥${item.item_price})`
+                          : item.item_title || item.item_id,
+                      })),
+                    ]}
+                    placeholder="选择要绑定的商品"
+                  />
+                  <p className="text-xs text-gray-500 mt-1">
+                    绑定商品后，购买该商品时将自动触发发货，匹配更精准
+                  </p>
+                </div>
+
+                {/* 关键词（商品绑定时可选，不绑定时必填） */}
                 <div>
-                  <label className="input-label">触发关键词 *</label>
+                  <label className="input-label">
+                    触发关键词 {!formItemId && <span className="text-red-500">*</span>}
+                  </label>
                   <input
                     type="text"
                     value={formKeyword}
                     onChange={(e) => setFormKeyword(e.target.value)}
                     className="input-ios"
-                    placeholder="输入触发自动发货的关键词"
-                    required
+                    placeholder={formItemId ? '已绑定商品，关键词作为备用匹配' : '输入触发自动发货的关键词'}
+                    required={!formItemId}
                   />
+                  {formItemId && (
+                    <p className="text-xs text-gray-500 mt-1">
+                      已绑定商品时，关键词作为备用匹配方式
+                    </p>
+                  )}
                 </div>
+
                 <div className="input-group">
                   <label className="input-label">关联卡券 *</label>
                   <Select
@@ -299,7 +389,7 @@ export function Delivery() {
                       { value: '', label: '请选择卡券' },
                       ...cards.map((card) => ({
                         value: String(card.id),
-                        label: card.is_multi_spec 
+                        label: card.is_multi_spec
                           ? `${card.name} [${card.spec_name}: ${card.spec_value}]`
                           : card.name || card.text_content?.substring(0, 20) || `卡券 ${card.id}`,
                       })),
@@ -321,16 +411,62 @@ export function Delivery() {
                   <button
                     type="button"
                     onClick={() => setFormEnabled(!formEnabled)}
-                    className={`relative inline-flex h-6 w-11 items-center rounded-full transition-colors ${
-                      formEnabled ? 'bg-blue-600' : 'bg-slate-300 dark:bg-slate-600'
-                    }`}
+                    className={`relative inline-flex h-6 w-11 items-center rounded-full transition-colors ${formEnabled ? 'bg-blue-600' : 'bg-slate-300 dark:bg-slate-600'
+                      }`}
                   >
                     <span
-                      className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${
-                        formEnabled ? 'translate-x-6' : 'translate-x-1'
-                      }`}
+                      className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${formEnabled ? 'translate-x-6' : 'translate-x-1'
+                        }`}
                     />
                   </button>
+                </div>
+
+                {/* 确认发货设置 */}
+                <div className="border-t border-slate-200 dark:border-slate-700 pt-4 mt-2">
+                  <div className="flex items-center justify-between">
+                    <div className="flex items-center gap-2">
+                      <ShieldCheck className="w-4 h-4 text-amber-500" />
+                      <span className="text-sm font-medium text-slate-700 dark:text-slate-200">确认后发货</span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setFormRequireConfirm(!formRequireConfirm)}
+                      className={`relative inline-flex h-6 w-11 items-center rounded-full transition-colors ${formRequireConfirm ? 'bg-amber-500' : 'bg-slate-300 dark:bg-slate-600'
+                        }`}
+                    >
+                      <span
+                        className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${formRequireConfirm ? 'translate-x-6' : 'translate-x-1'
+                          }`}
+                      />
+                    </button>
+                  </div>
+                  <p className="text-xs text-gray-500 mt-1">开启后，发货前会先发送确认消息，买家回复确认关键词后才会发货</p>
+
+                  {formRequireConfirm && (
+                    <div className="mt-3 space-y-3 pl-6 border-l-2 border-amber-200 dark:border-amber-700">
+                      <div>
+                        <label className="input-label">确认提示消息</label>
+                        <textarea
+                          value={formConfirmMessage}
+                          onChange={(e) => setFormConfirmMessage(e.target.value)}
+                          className="input-ios h-16 resize-none text-sm"
+                          placeholder="您好！发货后不支持退换，请回复「确认」后我们将立即发送卡券。"
+                        />
+                        <p className="text-xs text-gray-400 mt-0.5">留空使用默认提示语</p>
+                      </div>
+                      <div>
+                        <label className="input-label">确认关键词</label>
+                        <input
+                          type="text"
+                          value={formConfirmKeywords}
+                          onChange={(e) => setFormConfirmKeywords(e.target.value)}
+                          className="input-ios text-sm"
+                          placeholder="确认"
+                        />
+                        <p className="text-xs text-gray-400 mt-0.5">多个关键词用逗号分隔，如：确认,好的,收到</p>
+                      </div>
+                    </div>
+                  )}
                 </div>
               </div>
               <div className="modal-footer">

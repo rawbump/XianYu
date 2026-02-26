@@ -1,5 +1,5 @@
 import { get, post, put, del } from '@/utils/request'
-import type { ApiResponse, DeliveryRule } from '@/types'
+import type { ApiResponse, DeliveryRule, DeliveryItem } from '@/types'
 
 // 获取发货规则列表
 export const getDeliveryRules = async (): Promise<{ success: boolean; data?: DeliveryRule[] }> => {
@@ -27,4 +27,11 @@ export const deleteDeliveryRule = (ruleId: string): Promise<ApiResponse> => {
 // 获取账号的发货规则
 export const getDeliveryRulesByAccount = (accountId: string): Promise<DeliveryRule[]> => {
   return get(`/delivery-rules/${accountId}`)
+}
+
+// 获取可绑定商品列表
+export const getItemsForDelivery = async (): Promise<{ success: boolean; data?: DeliveryItem[] }> => {
+  const result = await get<DeliveryItem[]>('/items-for-delivery')
+  const data = Array.isArray(result) ? result : []
+  return { success: true, data }
 }

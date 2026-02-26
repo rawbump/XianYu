@@ -246,9 +246,12 @@ export default defineConfig(({ command }) => ({
     },
   },
   build: {
-    outDir: 'dist',
+    // Docker 容器内构建时直接输出到 /app/static/，避免手动拷贝
+    outDir: process.env.DOCKER_ENV ? '/app/static' : 'dist',
     // 资源放在 assets 目录，通过 base 配置让引用路径为 /static/assets/
     assetsDir: 'assets',
+    // Docker 容器内构建时清空旧文件（但保留 uploads 等动态目录）
+    emptyOutDir: !process.env.DOCKER_ENV,
   },
   // 只在生产构建时使用 /static/ 作为 base，开发模式使用 /
   base: command === 'build' ? '/static/' : '/',

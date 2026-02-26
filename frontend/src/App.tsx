@@ -16,8 +16,11 @@ import { Delivery } from '@/pages/delivery/Delivery'
 import { NotificationChannels } from '@/pages/notifications/NotificationChannels'
 import { MessageNotifications } from '@/pages/notifications/MessageNotifications'
 import { Settings } from '@/pages/settings/Settings'
+import { Messages } from '@/pages/messages/Messages'
 import { ItemReplies } from '@/pages/item-replies/ItemReplies'
+import { Connection } from '@/pages/connection/Connection'
 import { ItemSearch } from '@/pages/search/ItemSearch'
+import { ItemKnowledge } from '@/pages/item-knowledge/ItemKnowledge'
 import { Users } from '@/pages/admin/Users'
 import { Logs } from '@/pages/admin/Logs'
 import { RiskLogs } from '@/pages/admin/RiskLogs'
@@ -38,18 +41,18 @@ function ProtectedRoute({ children }: { children: React.ReactNode }) {
     if (!_hasHydrated) {
       return
     }
-    
+
     // 防止并发检查
     if (checkingRef.current) {
       return
     }
-    
+
     const checkAuth = async () => {
       checkingRef.current = true
-      
+
       // 优先使用 store 中的 token，其次是 localStorage
       const token = storeToken || localStorage.getItem('auth_token')
-      
+
       if (!token) {
         setAuthState('unauthenticated')
         checkingRef.current = false
@@ -66,7 +69,7 @@ function ProtectedRoute({ children }: { children: React.ReactNode }) {
             is_admin: result.is_admin || false,
           })
           setAuthState('authenticated')
-          
+
           // 检查是否已同意免责声明（针对每个用户）
           const disclaimerKey = `disclaimer_accepted_${result.user_id}`
           const disclaimerAccepted = localStorage.getItem(disclaimerKey)
@@ -150,8 +153,10 @@ function App() {
           <Route index element={<Navigate to="/dashboard" replace />} />
           <Route path="dashboard" element={<Dashboard />} />
           <Route path="accounts" element={<Accounts />} />
+          <Route path="connection" element={<Connection />} />
           <Route path="items" element={<Items />} />
           <Route path="orders" element={<Orders />} />
+          <Route path="messages" element={<Messages />} />
           <Route path="keywords" element={<Keywords />} />
           <Route path="item-replies" element={<ItemReplies />} />
           <Route path="cards" element={<Cards />} />
@@ -159,6 +164,7 @@ function App() {
           <Route path="notification-channels" element={<NotificationChannels />} />
           <Route path="message-notifications" element={<MessageNotifications />} />
           <Route path="item-search" element={<ItemSearch />} />
+          <Route path="item-knowledge" element={<ItemKnowledge />} />
           <Route path="settings" element={<Settings />} />
           <Route path="disclaimer" element={<Disclaimer />} />
           <Route path="about" element={<About />} />

@@ -7,6 +7,7 @@ import {
   Package,
   ShoppingCart,
   MessageSquare,
+  MessageSquareText,
   CreditCard,
   Truck,
   Bell,
@@ -22,6 +23,8 @@ import {
   PanelLeftClose,
   PanelLeft,
   AlertTriangle,
+  Link2,
+  BookOpen,
 } from 'lucide-react'
 import { useAuthStore } from '@/store/authStore'
 import { useUIStore } from '@/store/uiStore'
@@ -37,10 +40,13 @@ interface NavItem {
 const mainNavItems: NavItem[] = [
   { icon: LayoutDashboard, label: '仪表盘', path: '/dashboard' },
   { icon: Users, label: '账号管理', path: '/accounts' },
+  { icon: Link2, label: '连接管理', path: '/connection' },
   { icon: Package, label: '商品管理', path: '/items' },
   { icon: ShoppingCart, label: '订单管理', path: '/orders' },
+  { icon: MessageSquareText, label: '消息管理', path: '/messages' },
   { icon: MessageSquare, label: '自动回复', path: '/keywords' },
   { icon: MessageCircle, label: '指定商品回复', path: '/item-replies' },
+  { icon: BookOpen, label: '商品知识库', path: '/item-knowledge' },
   { icon: CreditCard, label: '卡券管理', path: '/cards' },
   { icon: Truck, label: '自动发货', path: '/delivery' },
   { icon: Bell, label: '通知渠道', path: '/notification-channels' },
@@ -99,7 +105,7 @@ export function Sidebar() {
           cn(
             'flex items-center gap-3 px-3 py-2.5 rounded-md text-sm transition-all duration-150',
             !showLabel && 'justify-center px-2',
-            isActive 
+            isActive
               ? 'bg-blue-600 text-white dark:text-white hover:text-white hover:bg-blue-700 shadow-sm'
               : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-white/10'
           )
@@ -218,8 +224,8 @@ export function Sidebar() {
       {/* Mobile toggle button - 只在 <640px 且侧边栏关闭时显示 */}
       <motion.button
         initial={{ opacity: 0, scale: 0.9 }}
-        animate={{ 
-          opacity: sidebarMobileOpen ? 0 : 1, 
+        animate={{
+          opacity: sidebarMobileOpen ? 0 : 1,
           scale: sidebarMobileOpen ? 0.9 : 1
         }}
         transition={{ duration: 0.15 }}

@@ -360,6 +360,9 @@ class AIReplyEngine:
                 item_desc += f"商品价格: {item_info.get('price', '未知')}元\n"
                 item_desc += f"商品描述: {item_info.get('desc', '无')}"
 
+                # 7.5 获取商品知识摘要
+                knowledge_section = self._get_knowledge_for_prompt(item_id, cookie_id)
+
                 # 8. 构建对话历史
                 context_str = "\n".join([f"{msg['role']}: {msg['content']}" for msg in context[-10:]])  # 最近10条
 
@@ -370,7 +373,7 @@ class AIReplyEngine:
 
                 user_prompt = f"""商品信息：
 {item_desc}
-
+{knowledge_section}
 对话历史：
 {context_str}
 
@@ -441,6 +444,35 @@ class AIReplyEngine:
         except Exception as e:
             logger.error(f"异步生成回复失败: {e}")
             return None
+
+    def _get_knowledge_for_prompt(self, item_id: str, cookie_id: str) -> str:
+        """获取商品知识摘要并格式化为prompt片段"""
+        try:
+            if not item_id:
+                return ""
+            knowledge = db_manager.get_item_knowledge(item_id, cookie_id)
+            if not knowledge or not knowledge.get('summary'):
+                return ""
+            
+            parts = [f"\n商品知识库（基于{knowledge.get('conversation_count', 0)}个买家的历史咨询总结）："]
+            parts.append(f"摘要：{knowledge['summary']}")
+            
+            # 解析FAQ
+            if knowledge.get('faq_json'):
+                try:
+                    faq_list = json.loads(knowledge['faq_json'])
+                    if faq_list:
+                        parts.append("常见问答：")
+                        for i, faq in enumerate(faq_list[:8], 1):  # 最多8条FAQ
+                            parts.append(f"  Q{i}: {faq.get('q', '')}")
+                            parts.append(f"  A{i}: {faq.get('a', '')}")
+                except json.JSONDecodeError:
+                    pass
+            
+            return "\n".join(parts) + "\n"
+        except Exception as e:
+            logger.error(f"获取商品知识摘要失败: {e}")
+            return ""
     
     def get_conversation_context(self, chat_id: str, cookie_id: str, limit: int = 20) -> List[Dict]:
         """获取对话上下文"""
