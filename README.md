@@ -1,24 +1,5 @@
 # 爱用不用，风险自担！！！爱用不用，风险自担！！！爱用不用，风险自担！！！
 
-## 交流群
-
-| 微信群 | 微信群1 | QQ群 |
-|:---:|:---:|:---:|
-| ![微信群](static/wechat-group.png) | ![微信群1](static/wechat-group1.png) | ![QQ群](static/qq-group.png) |
-
-
-
-<details>
-<summary>⚠️ 以下是某些不知名人士提供的分析报告，请一定要看，谨慎使用啊，切莫自误啊（点击展开）</summary>
-
-# xianyu-auto-reply 安全漏洞披露报告
-
-**项目地址**: https://github.com/zhinianboke/xianyu-auto-reply  
-**审计日期**: 2024-12-19  
-**严重程度**: 高危  
-**影响用户**: 数千至上万用户
-
----
 
 ## 摘要
 
