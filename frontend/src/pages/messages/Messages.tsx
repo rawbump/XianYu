@@ -4,11 +4,11 @@ import { MessageSquare, Search, Send, RefreshCw, ChevronLeft, ChevronRight, User
 import { getConversations, getConversationMessages, sendQuickReply } from '@/api/messages'
 import type { Conversation, ChatMessage } from '@/api/messages'
 import { getConnectionStatusList, type ConnectionStatus } from '@/api/connection'
-import { get } from '@/utils/request'
+import { getAccountDetails } from '@/api/accounts'
 
 interface Account {
     id: string
-    value: string
+    name: string
 }
 
 export function Messages() {
@@ -77,10 +77,8 @@ export function Messages() {
     useEffect(() => {
         const loadAccounts = async () => {
             try {
-                const result = await get<{ cookies?: Record<string, string> }>('/api/cookies')
-                if (result.cookies) {
-                    setAccounts(Object.entries(result.cookies).map(([id, value]) => ({ id, value: value as string })))
-                }
+                const accs = await getAccountDetails()
+                setAccounts(accs.map(a => ({ id: a.id, name: a.note || a.id })))
             } catch { /* ignore */ }
         }
         loadAccounts()
@@ -235,7 +233,7 @@ export function Messages() {
                         >
                             <option value="">全部账号</option>
                             {accounts.map((acc) => (
-                                <option key={acc.id} value={acc.id}>{acc.id}</option>
+                                <option key={acc.id} value={acc.id}>{acc.name !== acc.id ? `${acc.name} (${acc.id.slice(0, 8)}...)` : acc.id}</option>
                             ))}
                         </select>
                         {/* WebSocket 连接状态指示器 */}

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { FormEvent } from 'react'
-import { Plus, RefreshCw, QrCode, Key, Edit2, Trash2, Power, PowerOff, X, Loader2, Clock, CheckCircle, MessageSquare, Bot, Eye, EyeOff, AlertTriangle } from 'lucide-react'
-import { getAccountDetails, deleteAccount, updateAccountCookie, updateAccountStatus, updateAccountRemark, addAccount, generateQRLogin, checkQRLoginStatus, passwordLogin, updateAccountAutoConfirm, updateAccountPauseDuration, getAllAIReplySettings, getAIReplySettings, updateAIReplySettings, updateAccountLoginInfo, type AIReplySettings } from '@/api/accounts'
+import { Plus, RefreshCw, QrCode, Key, Edit2, Trash2, Power, PowerOff, X, Loader2, Clock, CheckCircle, MessageSquare, Bot, Eye, EyeOff, AlertTriangle, User } from 'lucide-react'
+import { getAccountDetails, deleteAccount, updateAccountCookie, updateAccountStatus, updateAccountRemark, addAccount, generateQRLogin, checkQRLoginStatus, passwordLogin, updateAccountAutoConfirm, updateAccountPauseDuration, getAllAIReplySettings, getAIReplySettings, updateAIReplySettings, updateAccountLoginInfo, fetchAccountNickname, type AIReplySettings } from '@/api/accounts'
 import { getKeywords, getDefaultReply, updateDefaultReply } from '@/api/keywords'
 import { checkDefaultPassword } from '@/api/settings'
 import { useUIStore } from '@/store/uiStore'
@@ -22,7 +22,7 @@ export function Accounts() {
   const [loading, setLoading] = useState(true)
   const [accounts, setAccounts] = useState<AccountWithKeywordCount[]>([])
   const [activeModal, setActiveModal] = useState<ModalType>(null)
-  
+
   // 默认密码检查状态
   const [usingDefaultPassword, setUsingDefaultPassword] = useState(false)
   const [showPasswordWarning, setShowPasswordWarning] = useState(false)
@@ -125,7 +125,7 @@ export function Accounts() {
   // 单独的 useEffect 检查默认密码
   useEffect(() => {
     if (!_hasHydrated || !isAuthenticated || !token || !user) return
-    
+
     // 检查是否使用默认密码
     const checkPassword = async () => {
       if (user.is_admin) {
@@ -166,7 +166,7 @@ export function Accounts() {
       setShowPasswordWarning(true)
       return
     }
-    
+
     setActiveModal('qrcode')
     setQrStatus('loading')
     try {
@@ -186,7 +186,7 @@ export function Accounts() {
       addToast({ type: 'error', message: '生成二维码失败' })
     }
   }
-  
+
   // 检查默认密码后打开弹窗
   const handleOpenModal = (modal: ModalType) => {
     if (usingDefaultPassword && (modal === 'password' || modal === 'manual')) {
@@ -351,6 +351,26 @@ export function Accounts() {
     }
   }
 
+  // ==================== 获取闲鱼昵称 ====================
+  const handleFetchNickname = async (accountId: string) => {
+    try {
+      addToast({ type: 'info', message: '正在获取昵称...' })
+      const result = await fetchAccountNickname(accountId)
+      if (result.success) {
+        // 更新本地状态
+        setAccounts(prev => prev.map(acc =>
+          acc.id === accountId ? { ...acc, nickname: result.nickname } : acc
+        ))
+        addToast({ type: 'success', message: result.message })
+      } else {
+        addToast({ type: 'warning', message: result.message })
+      }
+    } catch (error: unknown) {
+      const msg = error instanceof Error ? error.message : '获取昵称失败'
+      addToast({ type: 'error', message: msg })
+    }
+  }
+
   // ==================== 编辑账号 ====================
   const openEditModal = (account: AccountDetail) => {
     setEditingAccount(account)
@@ -395,11 +415,11 @@ export function Accounts() {
       }
 
       // 更新登录信息
-      const loginInfoChanged = 
+      const loginInfoChanged =
         editUsername !== (editingAccount.username || '') ||
         editLoginPassword !== (editingAccount.login_password || '') ||
         editShowBrowser !== (editingAccount.show_browser || false)
-      
+
       if (loginInfoChanged) {
         promises.push(updateAccountLoginInfo(editingAccount.id, {
           username: editUsername,
@@ -426,7 +446,7 @@ export function Accounts() {
     setDefaultReplyImageUrl('')
     setDefaultReplyOnce(false)
     setActiveModal('default-reply')
-    
+
     // 加载当前默认回复
     try {
       const result = await getDefaultReply(account.id)
@@ -440,7 +460,7 @@ export function Accounts() {
 
   const handleSaveDefaultReply = async () => {
     if (!defaultReplyAccount) return
-    
+
     try {
       setDefaultReplySaving(true)
       await updateDefaultReply(defaultReplyAccount.id, defaultReplyContent, true, defaultReplyOnce, defaultReplyImageUrl)
@@ -457,12 +477,12 @@ export function Accounts() {
   const handleUploadDefaultReplyImage = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0]
     if (!file) return
-    
+
     try {
       setUploadingDefaultReplyImage(true)
       const formData = new FormData()
       formData.append('image', file)
-      
+
       const response = await fetch('/upload-image', {
         method: 'POST',
         headers: {
@@ -470,7 +490,7 @@ export function Accounts() {
         },
         body: formData
       })
-      
+
       const result = await response.json()
       if (result.image_url) {
         setDefaultReplyImageUrl(result.image_url)
@@ -658,7 +678,34 @@ export function Accounts() {
               ) : (
                 accounts.map((account) => (
                   <tr key={account.id}>
-                    <td className="font-medium text-blue-600 dark:text-blue-400">{account.id}</td>
+                    <td>
+                      <div>
+                        {account.nickname ? (
+                          <>
+                            <span className="font-medium text-slate-900 dark:text-white">{account.nickname}</span>
+                            {account.note && <p className="text-xs text-slate-400 dark:text-slate-500 mt-0.5">{account.note}</p>}
+                            <p className="text-xs text-slate-400 dark:text-slate-500 mt-0.5">{account.id}</p>
+                          </>
+                        ) : account.note ? (
+                          <>
+                            <span className="font-medium text-slate-900 dark:text-white">{account.note}</span>
+                            <p className="text-xs text-slate-400 dark:text-slate-500 mt-0.5">{account.id}</p>
+                          </>
+                        ) : (
+                          <span className="font-medium text-blue-600 dark:text-blue-400">{account.id}</span>
+                        )}
+                        {!account.nickname && (
+                          <button
+                            onClick={() => handleFetchNickname(account.id)}
+                            className="mt-1 inline-flex items-center gap-1 px-2 py-0.5 text-xs text-blue-600 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-900/20 rounded transition-colors"
+                            title="从闲鱼获取昵称"
+                          >
+                            <User className="w-3 h-3" />
+                            获取昵称
+                          </button>
+                        )}
+                      </div>
+                    </td>
                     <td>
                       <span className="inline-flex items-center gap-1.5 text-sm">
                         <MessageSquare className="w-3.5 h-3.5 text-blue-500" />
@@ -675,11 +722,10 @@ export function Accounts() {
                     <td>
                       <button
                         onClick={() => handleToggleAI(account)}
-                        className={`inline-flex items-center gap-1.5 px-2 py-1 rounded text-xs font-medium transition-colors ${
-                          account.aiEnabled 
-                            ? 'bg-purple-100 text-purple-700 dark:bg-purple-900/30 dark:text-purple-300 hover:bg-purple-200 dark:hover:bg-purple-900/50' 
-                            : 'bg-slate-100 text-slate-500 dark:bg-slate-700 dark:text-slate-400 hover:bg-slate-200 dark:hover:bg-slate-600'
-                        }`}
+                        className={`inline-flex items-center gap-1.5 px-2 py-1 rounded text-xs font-medium transition-colors ${account.aiEnabled
+                          ? 'bg-purple-100 text-purple-700 dark:bg-purple-900/30 dark:text-purple-300 hover:bg-purple-200 dark:hover:bg-purple-900/50'
+                          : 'bg-slate-100 text-slate-500 dark:bg-slate-700 dark:text-slate-400 hover:bg-slate-200 dark:hover:bg-slate-600'
+                          }`}
                         title={account.aiEnabled ? '点击关闭AI回复' : '点击开启AI回复'}
                       >
                         <Bot className="w-3.5 h-3.5" />
@@ -992,14 +1038,12 @@ export function Accounts() {
                   <button
                     type="button"
                     onClick={() => setEditAutoConfirm(!editAutoConfirm)}
-                    className={`relative inline-flex h-6 w-11 items-center rounded-full transition-colors ${
-                      editAutoConfirm ? 'bg-blue-600' : 'bg-slate-300 dark:bg-slate-600'
-                    }`}
+                    className={`relative inline-flex h-6 w-11 items-center rounded-full transition-colors ${editAutoConfirm ? 'bg-blue-600' : 'bg-slate-300 dark:bg-slate-600'
+                      }`}
                   >
                     <span
-                      className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${
-                        editAutoConfirm ? 'translate-x-6' : 'translate-x-1'
-                      }`}
+                      className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${editAutoConfirm ? 'translate-x-6' : 'translate-x-1'
+                        }`}
                     />
                   </button>
                 </div>
@@ -1068,14 +1112,12 @@ export function Accounts() {
                       <button
                         type="button"
                         onClick={() => setEditShowBrowser(!editShowBrowser)}
-                        className={`relative inline-flex h-6 w-11 items-center rounded-full transition-colors ${
-                          editShowBrowser ? 'bg-blue-600' : 'bg-slate-300 dark:bg-slate-600'
-                        }`}
+                        className={`relative inline-flex h-6 w-11 items-center rounded-full transition-colors ${editShowBrowser ? 'bg-blue-600' : 'bg-slate-300 dark:bg-slate-600'
+                          }`}
                       >
                         <span
-                          className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${
-                            editShowBrowser ? 'translate-x-6' : 'translate-x-1'
-                          }`}
+                          className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${editShowBrowser ? 'translate-x-6' : 'translate-x-1'
+                            }`}
                         />
                       </button>
                     </div>

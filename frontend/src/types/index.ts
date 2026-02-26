@@ -42,6 +42,7 @@ export interface AccountDetail extends Account {
   username?: string
   login_password?: string
   show_browser?: boolean
+  nickname?: string
 }
 
 // 关键词相关类型

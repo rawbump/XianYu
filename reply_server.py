@@ -1357,9 +1357,104 @@ def get_cookies_details(current_user: Dict[str, Any] = Depends(get_current_user)
             'enabled': cookie_enabled,
             'auto_confirm': auto_confirm,
             'remark': remark,
-            'pause_duration': cookie_details.get('pause_duration', 10) if cookie_details else 10
+            'pause_duration': cookie_details.get('pause_duration', 10) if cookie_details else 10,
+            'nickname': cookie_details.get('nickname', '') if cookie_details else ''
         })
     return result
+
+
+@app.post("/cookies/{cid}/fetch-nickname")
+async def fetch_cookie_nickname(cid: str, current_user: Dict[str, Any] = Depends(get_current_user)):
+    """通过闲鱼API自动获取账号昵称"""
+    try:
+        from db_manager import db_manager
+        import aiohttp
+        from utils.xianyu_utils import trans_cookies, generate_sign
+
+        # 获取cookie详情
+        cookie_details = db_manager.get_cookie_details(cid)
+        if not cookie_details:
+            raise HTTPException(status_code=404, detail="账号不存在")
+
+        cookie_value = cookie_details.get('value', '')
+        if not cookie_value:
+            raise HTTPException(status_code=400, detail="Cookie值为空")
+
+        # 解析cookies
+        cookies_dict = trans_cookies(cookie_value)
+        token = cookies_dict.get('_m_h5_tk', '').split('_')[0] if '_m_h5_tk' in cookies_dict else ''
+
+        if not token:
+            raise HTTPException(status_code=400, detail="Cookie中缺少_m_h5_tk，请重新登录")
+
+        # 构造API请求 - 获取在售商品列表
+        t = str(int(time.time() * 1000))
+        data = json.dumps({"pageNumber": 1, "pageSize": 1}, separators=(',', ':'))
+        sign = generate_sign(t, token, data)
+        app_key = "34839810"
+
+        url = f"https://h5api.m.goofish.com/h5/mtop.idle.web.xyh.item.list/1.0/"
+        params = {
+            'jsv': '2.7.2',
+            'appKey': app_key,
+            't': t,
+            'sign': sign,
+            'v': '1.0',
+            'type': 'originaljson',
+            'dataType': 'json',
+            'api': 'mtop.idle.web.xyh.item.list',
+            'data': data
+        }
+
+        headers = {
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+            'Referer': 'https://www.goofish.com/',
+            'Origin': 'https://www.goofish.com',
+            'Cookie': cookie_value
+        }
+
+        async with aiohttp.ClientSession() as session:
+            async with session.get(url, params=params, headers=headers, timeout=aiohttp.ClientTimeout(total=15)) as resp:
+                result = await resp.json()
+
+                logger.info(f"获取昵称API响应: ret={result.get('ret', [])}")
+
+                ret = result.get('ret', [])
+                ret_str = ret[0] if ret else ''
+
+                # 检查是否需要重新登录
+                if 'FAIL_SYS_SESSION_EXPIRED' in ret_str or 'FAIL_SYS_TOKEN_EXOIRED' in ret_str:
+                    raise HTTPException(status_code=401, detail="Cookie已过期，请重新登录")
+
+                # 尝试从data中提取用户信息
+                data_result = result.get('data', {})
+                nickname = ''
+
+                # 方式1: 从商品列表中获取卖家昵称
+                item_list = data_result.get('data', {}).get('itemList', [])
+                if item_list:
+                    first_item = item_list[0]
+                    # 卖家昵称可能在不同字段
+                    nickname = first_item.get('userNickName', '') or first_item.get('sellerNick', '') or first_item.get('nickName', '')
+
+                # 方式2: 从用户信息中获取
+                if not nickname:
+                    user_info = data_result.get('data', {}).get('userInfo', {})
+                    nickname = user_info.get('nickName', '') or user_info.get('userNick', '')
+
+                if nickname:
+                    db_manager.update_cookie_nickname(cid, nickname)
+                    logger.info(f"成功获取账号 {cid} 的昵称: {nickname}")
+                    return {"success": True, "nickname": nickname, "message": f"昵称获取成功: {nickname}"}
+                else:
+                    logger.warning(f"账号 {cid} 未能获取昵称，API返回数据中未找到昵称字段")
+                    return {"success": False, "nickname": "", "message": "未能从API获取到昵称，该账号可能没有在售商品"}
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"获取账号昵称失败: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"获取昵称失败: {str(e)}")
 
 
 @app.post("/cookies")
@@ -6214,6 +6309,62 @@ def get_all_item_knowledge(
         result = db_manager.get_all_item_knowledge(cookie_id)
         return {"success": True, "items": result}
     except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post('/api/item-knowledge')
+def create_item_knowledge(
+    data: dict,
+    current_user: Dict[str, Any] = Depends(get_current_user)
+):
+    """手工添加商品知识条目"""
+    try:
+        from db_manager import db_manager
+        import json
+        item_id = data.get('item_id', '').strip()
+        cookie_id = data.get('cookie_id', '').strip()
+        item_title = data.get('item_title', '').strip()
+        summary = data.get('summary', '').strip()
+        faq_json = data.get('faq_json', '[]')
+        
+        if not item_id or not cookie_id:
+            return {"success": False, "message": "商品ID和账号不能为空"}
+        
+        # 如果faq_json传的是list则转为字符串
+        if isinstance(faq_json, list):
+            faq_json = json.dumps(faq_json, ensure_ascii=False)
+        
+        # 检查是否已存在
+        existing = db_manager.get_item_knowledge(item_id, cookie_id)
+        if existing:
+            return {"success": False, "message": "该商品知识条目已存在，请使用编辑功能"}
+        
+        # 如果提供了商品标题，先更新item_info表
+        if item_title:
+            try:
+                cursor = db_manager.conn.cursor()
+                cursor.execute('''
+                INSERT INTO item_info (item_id, cookie_id, title)
+                VALUES (?, ?, ?)
+                ON CONFLICT(item_id, cookie_id) DO UPDATE SET title = excluded.title
+                ''', (item_id, cookie_id, item_title))
+                db_manager.conn.commit()
+            except Exception:
+                pass  # item_info表不一定有这个结构，忽略
+        
+        success = db_manager.save_item_knowledge(
+            item_id=item_id,
+            cookie_id=cookie_id,
+            summary=summary,
+            faq_json=faq_json,
+            conversation_count=0,
+            message_count=0
+        )
+        if success:
+            return {"success": True, "message": "知识条目创建成功"}
+        return {"success": False, "message": "创建失败"}
+    except Exception as e:
+        logger.error(f"手工添加知识条目失败: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
 

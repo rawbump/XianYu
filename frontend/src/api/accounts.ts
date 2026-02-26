@@ -5,9 +5,9 @@ import type { Account, AccountDetail, ApiResponse } from '@/types'
 export const getAccounts = async (): Promise<Account[]> => {
   const ids: string[] = await get('/cookies')
   // 后端返回的是账号ID数组，转换为Account对象数组
-  return ids.map(id => ({ 
-    id, 
-    cookie: '', 
+  return ids.map(id => ({
+    id,
+    cookie: '',
     enabled: true,
     use_ai_reply: false,
     use_default_reply: false,
@@ -27,6 +27,7 @@ export const getAccountDetails = async (): Promise<AccountDetail[]> => {
     username?: string
     login_password?: string
     show_browser?: boolean
+    nickname?: string
   }
   const data = await get<BackendAccountDetail[]>('/cookies/details')
   // 后端返回 value 字段，前端使用 cookie 字段
@@ -40,9 +41,15 @@ export const getAccountDetails = async (): Promise<AccountDetail[]> => {
     username: item.username,
     login_password: item.login_password,
     show_browser: item.show_browser,
+    nickname: item.nickname,
     use_ai_reply: false,
     use_default_reply: false,
   }))
+}
+
+// 获取账号闲鱼昵称
+export const fetchAccountNickname = async (accountId: string): Promise<{ success: boolean; nickname: string; message: string }> => {
+  return post(`/cookies/${accountId}/fetch-nickname`, {})
 }
 
 // 添加账号

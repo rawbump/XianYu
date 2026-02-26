@@ -578,6 +578,12 @@ class DBManager:
                 cursor.execute("ALTER TABLE cookies ADD COLUMN pause_duration INTEGER DEFAULT 10")
                 logger.info("数据库迁移完成：添加pause_duration列")
 
+            # 检查cookies表是否存在nickname列
+            if 'nickname' not in cookie_columns:
+                logger.info("添加cookies表的nickname列...")
+                cursor.execute("ALTER TABLE cookies ADD COLUMN nickname TEXT DEFAULT ''")
+                logger.info("数据库迁移完成：添加nickname列")
+
         except Exception as e:
             logger.error(f"数据库迁移失败: {e}")
             # 迁移失败不应该阻止程序启动
@@ -1391,11 +1397,11 @@ class DBManager:
                 return None
 
     def get_cookie_details(self, cookie_id: str) -> Optional[Dict[str, any]]:
-        """获取Cookie的详细信息，包括user_id、auto_confirm、remark、pause_duration、username、password和show_browser"""
+        """获取Cookie的详细信息，包括user_id、auto_confirm、remark、pause_duration、username、password、show_browser和nickname"""
         with self.lock:
             try:
                 cursor = self.conn.cursor()
-                self._execute_sql(cursor, "SELECT id, value, user_id, auto_confirm, remark, pause_duration, username, password, show_browser, created_at FROM cookies WHERE id = ?", (cookie_id,))
+                self._execute_sql(cursor, "SELECT id, value, user_id, auto_confirm, remark, pause_duration, username, password, show_browser, created_at, nickname FROM cookies WHERE id = ?", (cookie_id,))
                 result = cursor.fetchone()
                 if result:
                     return {
@@ -1408,7 +1414,8 @@ class DBManager:
                         'username': result[6] or '',
                         'password': result[7] or '',
                         'show_browser': bool(result[8]) if result[8] is not None else False,
-                        'created_at': result[9]
+                        'created_at': result[9],
+                        'nickname': result[10] or '' if len(result) > 10 else ''
                     }
                 return None
             except Exception as e:
@@ -1439,6 +1446,19 @@ class DBManager:
                 return True
             except Exception as e:
                 logger.error(f"更新账号备注失败: {e}")
+                return False
+
+    def update_cookie_nickname(self, cookie_id: str, nickname: str) -> bool:
+        """更新Cookie的闲鱼昵称"""
+        with self.lock:
+            try:
+                cursor = self.conn.cursor()
+                self._execute_sql(cursor, "UPDATE cookies SET nickname = ? WHERE id = ?", (nickname, cookie_id))
+                self.conn.commit()
+                logger.info(f"更新账号 {cookie_id} 昵称: {nickname}")
+                return True
+            except Exception as e:
+                logger.error(f"更新账号昵称失败: {e}")
                 return False
 
     def update_cookie_pause_duration(self, cookie_id: str, pause_duration: int) -> bool:
